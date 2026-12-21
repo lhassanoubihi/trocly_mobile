@@ -2,12 +2,13 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
-import 'package:http/http.dart' as http;
+import '../core/network/trocly_http.dart';
 import 'package:socket_io_client/socket_io_client.dart' as io;
 import 'auth_controller.dart';
 import 'cycles_controller.dart';
 import 'meeting_controller.dart';
 import '../core/constants/api_constants.dart';
+import '../core/i18n/app_translations.dart';
 import '../core/theme/app_colors.dart';
 import '../core/widgets/in_app_toast.dart';
 
@@ -40,7 +41,8 @@ class ConversationModel {
     return ConversationModel(
       offerId: json['offerId']?.toString() ?? json['id']?.toString() ?? '',
       otherUserId: json['otherUser']?['id']?.toString() ?? '',
-      otherUserName: json['otherUser']?['displayName'] ?? 'Membre Trocly',
+      otherUserName: json['otherUser']?['displayName'] ??
+          ArabicContentHelper.msg('Membre Trocly', 'عضو تروكلي'),
       lastMessage: json['lastMessage'] ?? '',
       offerStatus: json['status'] ?? 'pending',
       soulte: json['soulte'] != null
@@ -89,7 +91,9 @@ class ChatMessage {
     final senderId =
         json['senderId']?.toString() ?? json['sender']?['id']?.toString() ?? '';
     final senderName =
-        json['senderName'] ?? json['sender']?['displayName'] ?? 'Membre';
+        json['senderName'] ??
+        json['sender']?['displayName'] ??
+        ArabicContentHelper.msg('Membre', 'عضو');
     final rawTime = json['createdAt'] ?? json['timestamp'];
     return ChatMessage(
       id: json['id']?.toString() ?? '',
@@ -121,6 +125,7 @@ class ChatController extends GetxController {
   String? _activeOfferId;
   String? _socketToken;
   Timer? _typingTimer;
+  int _loadGeneration = 0;
   Worker? _authWorker;
 
   String? get activeOfferId => _activeOfferId;
@@ -150,13 +155,6 @@ class ChatController extends GetxController {
 
   AuthController get _auth => Get.find<AuthController>();
 
-  Map<String, String> _getAuthHeaders() {
-    final token = _auth.authToken.value;
-    return {
-      'Content-Type': 'application/json',
-      if (token.isNotEmpty) 'Authorization': 'Bearer $token',
-    };
-  }
 
   String get _currentUserId => _auth.userId.value;
 
@@ -164,9 +162,8 @@ class ChatController extends GetxController {
     if (_auth.authToken.value.isEmpty) return;
     isLoading.value = true;
     try {
-      final resp = await http.get(
-        Uri.parse('$_apiUrl/messages/conversations'),
-        headers: _getAuthHeaders(),
+      final resp = await TroclyHttp.get(
+        '/messages/conversations',
       );
       if (resp.statusCode == 200) {
         final List data = jsonDecode(resp.body);
@@ -184,9 +181,8 @@ class ChatController extends GetxController {
   Future<void> fetchUnreadCount() async {
     if (_auth.authToken.value.isEmpty) return;
     try {
-      final resp = await http.get(
-        Uri.parse('$_apiUrl/messages/unread/count'),
-        headers: _getAuthHeaders(),
+      final resp = await TroclyHttp.get(
+        '/messages/unread/count',
       );
       if (resp.statusCode == 200) {
         final data = jsonDecode(resp.body);
@@ -199,40 +195,50 @@ class ChatController extends GetxController {
 
   Future<void> loadMessages(String offerId) async {
     if (_auth.authToken.value.isEmpty) return;
+    final generation = ++_loadGeneration;
     isMessagesLoading.value = true;
     try {
       // Discover active external real-time chat provider (Firebase / Supabase / Pusher)
-      http
-          .get(Uri.parse('$_apiUrl/messages/config'), headers: _getAuthHeaders())
-          .then((cfgResp) {
+      TroclyHttp.get('/messages/config').then((cfgResp) {
+        if (generation != _loadGeneration) return;
         if (cfgResp.statusCode == 200) {
-          final cfg = jsonDecode(cfgResp.body);
+          final cfg = TroclyHttp.tryDecodeJson(cfgResp.body);
           if (cfg is Map && cfg['provider'] != null) {
             externalChatProvider.value = cfg['provider'].toString();
           }
         }
       }).catchError((_) {});
 
-      final resp = await http.get(
-        Uri.parse('$_apiUrl/messages/offer/$offerId?page=1&limit=50'),
-        headers: _getAuthHeaders(),
+      final resp = await TroclyHttp.get(
+        '/messages/offer/${Uri.encodeComponent(offerId)}',
+        queryParameters: {'page': '1', 'limit': '50'},
       );
+      // A newer load superseded this one: discard stale history.
+      if (generation != _loadGeneration) return;
       if (resp.statusCode == 200) {
-        final List data = jsonDecode(resp.body);
+        final decoded = TroclyHttp.tryDecodeJson(resp.body);
+        final List data = decoded is List ? decoded : const [];
         messages.value = data
-            .map((e) => ChatMessage.fromJson(e, _currentUserId))
+            .whereType<Map>()
+            .map((e) => ChatMessage.fromJson(
+                Map<String, dynamic>.from(e), _currentUserId))
             .toList();
+        // Only mark as read after the history was successfully loaded.
+        await markOfferRead(offerId);
       }
-      await markOfferRead(offerId);
     } catch (e) {
       debugPrint('Error loadMessages: $e');
     } finally {
-      isMessagesLoading.value = false;
+      if (generation == _loadGeneration) {
+        isMessagesLoading.value = false;
+      }
     }
   }
 
   static String formatPreviewText(String raw) {
-    if (raw.startsWith('[PHOTO:')) return '📷 Photo';
+    if (raw.startsWith('[PHOTO:')) {
+      return ArabicContentHelper.isArabic ? '📷 صورة' : '📷 Photo';
+    }
     if (raw.startsWith('[LIEU:')) {
       return '📍 ${raw.substring(6, raw.endsWith(']') ? raw.length - 1 : raw.length)}';
     }
@@ -268,10 +274,10 @@ class ChatController extends GetxController {
   Future<void> markOfferRead(String offerId) async {
     if (_auth.authToken.value.isEmpty) return;
     try {
-      await http.patch(
-        Uri.parse('$_apiUrl/messages/offer/$offerId/read'),
-        headers: _getAuthHeaders(),
+      final resp = await TroclyHttp.patch(
+        '/messages/offer/${Uri.encodeComponent(offerId)}/read',
       );
+      if (resp.statusCode < 200 || resp.statusCode >= 300) return;
       // Immediately clear unread count on that conversation locally for snappy UI
       final idx = conversations.indexWhere((c) => c.offerId == offerId);
       if (idx != -1 && conversations[idx].unreadCount > 0) {
@@ -307,7 +313,7 @@ class ChatController extends GetxController {
       return;
     }
 
-    disconnectGlobalSocket();
+    _tearDownSocket(preserveActiveRoom: true);
     _socketToken = token;
 
     try {
@@ -369,7 +375,8 @@ class ChatController extends GetxController {
         final map = Map<String, dynamic>.from(data);
         final offerId = map['offerId']?.toString() ?? '';
         final senderId = map['senderId']?.toString() ?? '';
-        final senderName = map['senderName']?.toString() ?? 'Nouveau message';
+        final senderName = map['senderName']?.toString() ??
+            ArabicContentHelper.msg('Nouveau message', 'رسالة جديدة');
         final content = map['content']?.toString() ?? '';
 
         // Never notify the user who sent the message
@@ -417,26 +424,26 @@ class ChatController extends GetxController {
 
         if (action == 'proposed') {
           InAppToast.show(
-            title: 'Nouvelle proposition de rendez-vous',
-            body: 'Lieu : ${meeting.proposedLocation}',
+            title: ArabicContentHelper.msg('Nouvelle proposition de rendez-vous', 'اقتراح موعد جديد'),
+            body: ArabicContentHelper.msg('Lieu : ${meeting.proposedLocation}', 'المكان: ${meeting.proposedLocation}'),
             icon: Icons.event_available_rounded,
             accentColor: AppColors.accent,
             onTap: () => Get.toNamed('/my-qr/${meeting.id}'),
           );
         } else if (action == 'accepted') {
           InAppToast.show(
-            title: 'Rendez-vous confirmé !',
-            body: 'Vos codes QR pour ${meeting.proposedLocation} sont prêts.',
+            title: ArabicContentHelper.msg('Rendez-vous confirmé !', 'تم تأكيد الموعد!'),
+            body: ArabicContentHelper.msg('Vos codes QR pour ${meeting.proposedLocation} sont prêts.', 'رموز QR الخاصة بك لـ ${meeting.proposedLocation} جاهزة.'),
             icon: Icons.qr_code_2_rounded,
             accentColor: AppColors.success,
             onTap: () => Get.toNamed('/my-qr/${meeting.id}'),
           );
         } else if (action == 'cancelled') {
           InAppToast.show(
-            title: 'Rendez-vous annulé',
+            title: ArabicContentHelper.msg('Rendez-vous annulé', 'تم إلغاء الموعد'),
             body: meeting.cancelReason?.isNotEmpty == true
                 ? meeting.cancelReason!
-                : 'Le rendez-vous à ${meeting.proposedLocation} a été annulé.',
+                : ArabicContentHelper.msg('Le rendez-vous à ${meeting.proposedLocation} a été annulé.', 'تم إلغاء الموعد في ${meeting.proposedLocation}.'),
             icon: Icons.event_busy_rounded,
             accentColor: AppColors.error,
             onTap: () {
@@ -487,7 +494,8 @@ class ChatController extends GetxController {
         final map = Map<String, dynamic>.from(data);
         final action = map['action']?.toString() ?? '';
         final actorId = map['actorId']?.toString() ?? '';
-        final actorName = map['actorName']?.toString() ?? 'Membre';
+        final actorName = map['actorName']?.toString() ??
+            ArabicContentHelper.msg('Membre', 'عضو');
         final rawCycle = map['cycle'];
         if (rawCycle is! Map) return;
 
@@ -501,8 +509,8 @@ class ChatController extends GetxController {
 
         if (action == 'proposed') {
           InAppToast.show(
-            title: 'Échange à 3 proposé ! 🔄',
-            body: '$actorName vous invite dans un cycle triangulaire.',
+            title: ArabicContentHelper.msg('Échange à 3 proposé ! 🔄', 'تم اقتراح تبادل ثلاثي! 🔄'),
+            body: ArabicContentHelper.msg('$actorName vous invite dans un cycle triangulaire.', '$actorName يدعوك إلى تبادل ثلاثي.'),
             icon: Icons.hub_rounded,
             accentColor: AppColors.accent,
             onTap: () => Get.toNamed('/cycle/${parsed.id}'),
@@ -510,9 +518,9 @@ class ChatController extends GetxController {
         } else if (action == 'accepted') {
           InAppToast.show(
             title: parsed.status == 'accepted'
-                ? 'Cycle à 3 confirmé (3/3) ! ✅'
-                : 'Validation reçue (${parsed.acceptedCount}/3)',
-            body: '$actorName a accepté sa part de l\'échange à 3.',
+                ? ArabicContentHelper.msg('Cycle à 3 confirmé (3/3) ! ✅', 'تم تأكيد التبادل الثلاثي (3/3)! ✅')
+                : ArabicContentHelper.msg('Validation reçue (${parsed.acceptedCount}/3)', 'تم استلام التحقق (${parsed.acceptedCount}/3)'),
+            body: ArabicContentHelper.msg('$actorName a accepté sa part de l\'échange à 3.', '$actorName قبل حصته من التبادل الثلاثي.'),
             icon: Icons.verified_rounded,
             accentColor: AppColors.success,
             onTap: () => Get.toNamed('/cycle/${parsed.id}'),
@@ -520,10 +528,10 @@ class ChatController extends GetxController {
         } else if (action == 'message') {
           if (Get.currentRoute != '/cycle/${parsed.id}') {
             InAppToast.show(
-              title: 'Salon à 3 · $actorName',
+              title: ArabicContentHelper.msg('Salon à 3 · $actorName', 'محادثة ثلاثية · $actorName'),
               body: parsed.messages.isNotEmpty
                   ? (parsed.messages.last['content'] ?? '').toString()
-                  : 'Nouveau message',
+                  : ArabicContentHelper.msg('Nouveau message', 'رسالة جديدة'),
               icon: Icons.forum_rounded,
               accentColor: AppColors.accent,
               onTap: () => Get.toNamed('/cycle/${parsed.id}'),
@@ -577,9 +585,8 @@ class ChatController extends GetxController {
 
     // REST fallback when socket isn't connected
     try {
-      final resp = await http.post(
-        Uri.parse('$_apiUrl/messages/offer/$offerId'),
-        headers: _getAuthHeaders(),
+      final resp = await TroclyHttp.post(
+        '/messages/offer/${Uri.encodeComponent(offerId)}',
         body: jsonEncode({'content': trimmed}),
       );
       if (resp.statusCode == 200 || resp.statusCode == 201) {
@@ -605,7 +612,10 @@ class ChatController extends GetxController {
 
   void disconnect() => disconnectGlobalSocket();
 
-  void disconnectGlobalSocket() {
+  /// Tears down the socket transport. The active offer room is preserved
+  /// by default so a token rotation or reconnect rejoins it on connect;
+  /// [disconnectGlobalSocket] clears it (logout / controller close).
+  void _tearDownSocket({bool preserveActiveRoom = true}) {
     _typingTimer?.cancel();
     if (_socket != null) {
       if (_activeOfferId != null) {
@@ -615,10 +625,12 @@ class ChatController extends GetxController {
       _socket = null;
     }
     _socketToken = null;
-    _activeOfferId = null;
+    if (!preserveActiveRoom) _activeOfferId = null;
     isConnected.value = false;
     typingUsers.clear();
   }
+
+  void disconnectGlobalSocket() => _tearDownSocket(preserveActiveRoom: false);
 
   @override
   void onClose() {

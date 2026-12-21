@@ -1,9 +1,8 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
-import 'package:http/http.dart' as http;
-import '../../../../controllers/auth_controller.dart';
-import '../../../../core/constants/api_constants.dart';
+import '../../../../core/network/trocly_http.dart';
+import '../../../../core/i18n/app_translations.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/theme/app_theme.dart';
 import '../../../../core/widgets/primary_button.dart';
@@ -20,17 +19,10 @@ class AdminModerationScreen extends StatefulWidget {
 }
 
 class _AdminModerationScreenState extends State<AdminModerationScreen> {
-  final AuthController _auth = Get.find<AuthController>();
   bool _loading = true;
   Map<String, dynamic>? _stats;
   List<dynamic> _reports = [];
   List<dynamic> _categories = [];
-
-  Map<String, String> _headers() => {
-        'Content-Type': 'application/json',
-        if (_auth.authToken.value.isNotEmpty)
-          'Authorization': 'Bearer ${_auth.authToken.value}',
-      };
 
   @override
   void initState() {
@@ -41,12 +33,10 @@ class _AdminModerationScreenState extends State<AdminModerationScreen> {
   Future<void> _loadAll() async {
     setState(() => _loading = true);
     try {
-      final base = ApiConstants.baseUrl;
       final res = await Future.wait([
-        http.get(Uri.parse('$base/admin/dashboard'), headers: _headers()),
-        http.get(Uri.parse('$base/admin/pending-reports'), headers: _headers()),
-        http.get(Uri.parse('$base/admin/popular-categories'),
-            headers: _headers()),
+        TroclyHttp.get('/admin/dashboard'),
+        TroclyHttp.get('/admin/pending-reports'),
+        TroclyHttp.get('/admin/popular-categories'),
       ]);
       if (res[0].statusCode == 200) {
         _stats = jsonDecode(res[0].body) as Map<String, dynamic>;
@@ -67,9 +57,8 @@ class _AdminModerationScreenState extends State<AdminModerationScreen> {
 
   Future<void> _resolveReport(String reportId, {required bool archive}) async {
     try {
-      final resp = await http.patch(
-        Uri.parse('${ApiConstants.baseUrl}/admin/reports/$reportId/resolve'),
-        headers: _headers(),
+      final resp = await TroclyHttp.patch(
+        '/admin/reports/${Uri.encodeComponent(reportId)}/resolve',
         body: jsonEncode({
           'status': 'resolved',
           'archiveListing': archive,
@@ -77,15 +66,15 @@ class _AdminModerationScreenState extends State<AdminModerationScreen> {
       );
       if (resp.statusCode == 200) {
         Get.snackbar(
-          'Signalement traité',
+          ArabicContentHelper.msg('Signalement traité', 'تم معالجة البلاغ'),
           archive
-              ? 'Annonce archivée et signalement résolu.'
-              : 'Signalement classé sans suite.',
+              ? ArabicContentHelper.msg('Annonce archivée et signalement résolu.', 'تم أرشفة الإعلان وحل البلاغ.')
+              : ArabicContentHelper.msg('Signalement classé sans suite.', 'تم تصنيف البلاغ دون متابعة.'),
         );
         await _loadAll();
       }
     } catch (_) {
-      Get.snackbar('Erreur', 'Impossible de traiter le signalement.');
+      Get.snackbar(ArabicContentHelper.msg('Erreur', 'خطأ'), ArabicContentHelper.msg('Impossible de traiter le signalement.', 'تعذّرت معالجة البلاغ.'));
     }
   }
 

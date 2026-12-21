@@ -1,9 +1,8 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
-import 'package:http/http.dart' as http;
-import '../../../../controllers/auth_controller.dart';
-import '../../../../core/constants/api_constants.dart';
+import '../../../../core/network/trocly_http.dart';
+import '../../../../core/i18n/app_translations.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/theme/app_theme.dart';
 import '../../../../core/widgets/primary_button.dart';
@@ -19,7 +18,6 @@ class ReportScreen extends StatefulWidget {
 
 class _ReportScreenState extends State<ReportScreen> {
   final _detailsController = TextEditingController();
-  final AuthController _auth = Get.find<AuthController>();
   String _selectedReason = 'fraud';
   bool _isSubmitting = false;
 
@@ -46,13 +44,8 @@ class _ReportScreenState extends State<ReportScreen> {
     final userId = args['userId']?.toString();
 
     try {
-      final resp = await http.post(
-        Uri.parse('${ApiConstants.baseUrl}/reports'),
-        headers: {
-          'Content-Type': 'application/json',
-          if (_auth.authToken.value.isNotEmpty)
-            'Authorization': 'Bearer ${_auth.authToken.value}',
-        },
+      final resp = await TroclyHttp.post(
+        '/reports',
         body: jsonEncode({
           if (listingId != null && listingId.isNotEmpty) 'reportedListingId': listingId,
           if (userId != null && userId.isNotEmpty) 'reportedUserId': userId,
@@ -65,10 +58,10 @@ class _ReportScreenState extends State<ReportScreen> {
         Get.snackbar('report_sent_title'.tr, 'report_sent_body'.tr);
       } else {
         final err = jsonDecode(resp.body);
-        Get.snackbar('error'.tr, err['message']?.toString() ?? 'Impossible d\'envoyer le signalement');
+        Get.snackbar('error'.tr, TroclyHttp.extractErrorMessage(err) ?? ArabicContentHelper.msg('Impossible d\'envoyer le signalement', 'تعذّر إرسال البلاغ'));
       }
     } catch (e) {
-      Get.snackbar('error'.tr, 'Impossible de contacter le serveur.');
+      Get.snackbar('error'.tr, TroclyHttp.networkErrorMessage());
     } finally {
       if (mounted) setState(() => _isSubmitting = false);
     }

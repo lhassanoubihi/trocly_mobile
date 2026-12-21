@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
-import 'package:http/http.dart' as http;
+import '../core/network/trocly_http.dart';
 import 'auth_controller.dart';
 import '../core/constants/api_constants.dart';
 import '../core/i18n/app_translations.dart';
@@ -174,16 +174,8 @@ class CyclesController extends GetxController {
   final isLoading = false.obs;
   final isSubmitting = false.obs;
 
-  String get _apiUrl => ApiConstants.baseUrl;
   AuthController get _auth => Get.find<AuthController>();
 
-  Map<String, String> _headers() {
-    final token = _auth.authToken.value;
-    return {
-      'Content-Type': 'application/json',
-      if (token.isNotEmpty) 'Authorization': 'Bearer $token',
-    };
-  }
 
   Future<void> refreshAll() async {
     if (_auth.authToken.value.isEmpty) {
@@ -202,9 +194,8 @@ class CyclesController extends GetxController {
   Future<void> fetchDiscoveredCycles() async {
     if (_auth.authToken.value.isEmpty) return;
     try {
-      final resp = await http.get(
-        Uri.parse('$_apiUrl/cycles/discover?limit=12'),
-        headers: _headers(),
+      final resp = await TroclyHttp.get(
+        '/cycles/discover?limit=12',
       );
       if (resp.statusCode == 200) {
         final List data = jsonDecode(resp.body);
@@ -220,9 +211,8 @@ class CyclesController extends GetxController {
   Future<void> fetchMyCycles() async {
     if (_auth.authToken.value.isEmpty) return;
     try {
-      final resp = await http.get(
-        Uri.parse('$_apiUrl/cycles/my'),
-        headers: _headers(),
+      final resp = await TroclyHttp.get(
+        '/cycles/my',
       );
       if (resp.statusCode == 200) {
         final List data = jsonDecode(resp.body);
@@ -238,9 +228,8 @@ class CyclesController extends GetxController {
   Future<CycleModel?> fetchCycleById(String id) async {
     if (_auth.authToken.value.isEmpty || id.isEmpty) return null;
     try {
-      final resp = await http.get(
-        Uri.parse('$_apiUrl/cycles/$id'),
-        headers: _headers(),
+      final resp = await TroclyHttp.get(
+        '/cycles/${Uri.encodeComponent(id)}',
       );
       if (resp.statusCode == 200) {
         final parsed = CycleModel.fromJson(
@@ -258,9 +247,8 @@ class CyclesController extends GetxController {
   Future<CycleModel?> proposeCycle(CycleModel detected, {String? message}) async {
     isSubmitting.value = true;
     try {
-      final resp = await http.post(
-        Uri.parse('$_apiUrl/cycles/propose'),
-        headers: _headers(),
+      final resp = await TroclyHttp.post(
+        '/cycles/propose',
         body: jsonEncode({
           'listingAId': detected.stepA.listingId,
           'listingBId': detected.stepB.listingId,
@@ -289,9 +277,8 @@ class CyclesController extends GetxController {
   Future<CycleModel?> acceptCycle(String cycleId) async {
     isSubmitting.value = true;
     try {
-      final resp = await http.patch(
-        Uri.parse('$_apiUrl/cycles/$cycleId/accept'),
-        headers: _headers(),
+      final resp = await TroclyHttp.patch(
+        '/cycles/${Uri.encodeComponent(cycleId)}/accept',
       );
       if (resp.statusCode == 200) {
         final updated = CycleModel.fromJson(
@@ -311,9 +298,8 @@ class CyclesController extends GetxController {
   Future<CycleModel?> rejectCycle(String cycleId) async {
     isSubmitting.value = true;
     try {
-      final resp = await http.patch(
-        Uri.parse('$_apiUrl/cycles/$cycleId/reject'),
-        headers: _headers(),
+      final resp = await TroclyHttp.patch(
+        '/cycles/${Uri.encodeComponent(cycleId)}/reject',
       );
       if (resp.statusCode == 200) {
         final updated = CycleModel.fromJson(
@@ -333,9 +319,8 @@ class CyclesController extends GetxController {
   Future<CycleModel?> sendCycleMessage(String cycleId, String content) async {
     if (content.trim().isEmpty) return null;
     try {
-      final resp = await http.post(
-        Uri.parse('$_apiUrl/cycles/$cycleId/messages'),
-        headers: _headers(),
+      final resp = await TroclyHttp.post(
+        '/cycles/${Uri.encodeComponent(cycleId)}/messages',
         body: jsonEncode({'content': content.trim()}),
       );
       if (resp.statusCode == 200 || resp.statusCode == 201) {
@@ -354,9 +339,8 @@ class CyclesController extends GetxController {
   Future<CycleModel?> completeCycle(String cycleId) async {
     isSubmitting.value = true;
     try {
-      final resp = await http.patch(
-        Uri.parse('$_apiUrl/cycles/$cycleId/complete'),
-        headers: _headers(),
+      final resp = await TroclyHttp.patch(
+        '/cycles/${Uri.encodeComponent(cycleId)}/complete',
       );
       if (resp.statusCode == 200) {
         final updated = CycleModel.fromJson(
@@ -375,9 +359,8 @@ class CyclesController extends GetxController {
 
   Future<Map<String, dynamic>?> fetchCycleMeetingPoint(String cycleId) async {
     try {
-      final resp = await http.get(
-        Uri.parse('$_apiUrl/cycles/$cycleId/meeting-point'),
-        headers: _headers(),
+      final resp = await TroclyHttp.get(
+        '/cycles/${Uri.encodeComponent(cycleId)}/meeting-point',
       );
       if (resp.statusCode == 200) {
         return Map<String, dynamic>.from(jsonDecode(resp.body));
@@ -390,9 +373,8 @@ class CyclesController extends GetxController {
 
   Future<Map<String, dynamic>?> fetchMyCycleQr(String cycleId) async {
     try {
-      final resp = await http.get(
-        Uri.parse('$_apiUrl/cycles/$cycleId/qr'),
-        headers: _headers(),
+      final resp = await TroclyHttp.get(
+        '/cycles/${Uri.encodeComponent(cycleId)}/qr',
       );
       if (resp.statusCode == 200) {
         return Map<String, dynamic>.from(jsonDecode(resp.body));
@@ -406,9 +388,8 @@ class CyclesController extends GetxController {
   Future<CycleModel?> scanCycleQr(String cycleId, String payload) async {
     isSubmitting.value = true;
     try {
-      final resp = await http.post(
-        Uri.parse('$_apiUrl/cycles/$cycleId/scan-qr'),
-        headers: _headers(),
+      final resp = await TroclyHttp.post(
+        '/cycles/${Uri.encodeComponent(cycleId)}/scan-qr',
         body: jsonEncode({'payload': payload.trim()}),
       );
       if (resp.statusCode == 200 || resp.statusCode == 201) {
@@ -421,7 +402,7 @@ class CyclesController extends GetxController {
         final err = jsonDecode(resp.body);
         Get.snackbar(
           ArabicContentHelper.msg('Erreur QR', 'خطأ في رمز QR'),
-          err['message']?.toString() ??
+          TroclyHttp.extractErrorMessage(err) ??
               ArabicContentHelper.msg('QR code invalide', 'رمز QR غير صالح'),
           backgroundColor: Get.theme.colorScheme.error,
           colorText: Get.theme.colorScheme.onError,

@@ -3,6 +3,7 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:get/get.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../../../../controllers/auth_controller.dart';
 import '../../../../controllers/listings_controller.dart';
 import '../../../../controllers/wishlist_controller.dart';
 import '../../../../core/i18n/app_translations.dart';
@@ -86,10 +87,21 @@ class _SearchScreenState extends State<SearchScreen> {
     });
   }
 
+  /// Recent searches are namespaced per account (guest while signed out)
+  /// and purged with the other user caches on logout.
+  String get _recentSearchesKey {
+    var uid = 'guest';
+    if (Get.isRegistered<AuthController>()) {
+      final id = Get.find<AuthController>().userId.value.trim();
+      if (id.isNotEmpty) uid = id;
+    }
+    return 'recent_searches_v1_$uid';
+  }
+
   Future<void> _loadRecentSearches() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final list = prefs.getStringList('recent_searches') ?? const [];
+      final list = prefs.getStringList(_recentSearchesKey) ?? const [];
       if (mounted) setState(() => _recentSearches = list);
     } catch (_) {}
   }
@@ -103,7 +115,7 @@ class _SearchScreenState extends State<SearchScreen> {
     setState(() => _recentSearches = updated);
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList('recent_searches', updated);
+      await prefs.setStringList(_recentSearchesKey, updated);
     } catch (_) {}
   }
 

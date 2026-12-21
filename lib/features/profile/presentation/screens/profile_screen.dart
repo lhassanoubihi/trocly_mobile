@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
-import 'package:http/http.dart' as http;
+import '../../../../core/network/trocly_http.dart';
 import 'package:share_plus/share_plus.dart';
 import '../../../../controllers/auth_controller.dart';
 import '../../../../controllers/favorites_controller.dart';
@@ -66,8 +66,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final uid = _auth.userId.value;
     if (uid.isEmpty) return;
     try {
-      final resp = await http.get(
-        Uri.parse('${ApiConstants.baseUrl}/users/$uid/public-profile'),
+      final resp = await TroclyHttp.get(
+        '/users/${Uri.encodeComponent(uid)}/public-profile',
+        auth: false,
       );
       if (resp.statusCode == 200 && mounted) {
         final d = jsonDecode(resp.body);

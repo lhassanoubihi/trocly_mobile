@@ -1,9 +1,8 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
-import 'package:http/http.dart' as http;
+import '../core/network/trocly_http.dart';
 import 'auth_controller.dart';
-import '../core/constants/api_constants.dart';
 import '../core/i18n/app_translations.dart';
 
 class ReviewModel {
@@ -77,16 +76,8 @@ class ReviewsController extends GetxController {
   final isLoading = false.obs;
   final errorMessage = ''.obs;
 
-  String get _apiUrl => ApiConstants.baseUrl;
   AuthController get _auth => Get.find<AuthController>();
 
-  Map<String, String> _headers() {
-    final token = _auth.authToken.value;
-    return {
-      'Content-Type': 'application/json',
-      if (token.isNotEmpty) 'Authorization': 'Bearer $token',
-    };
-  }
 
   /// D5 - Post a mutual review (JWT authenticated)
   Future<bool> submitReview({
@@ -98,9 +89,8 @@ class ReviewsController extends GetxController {
     isLoading.value = true;
     errorMessage.value = '';
     try {
-      final resp = await http.post(
-        Uri.parse('$_apiUrl/reviews'),
-        headers: _headers(),
+      final resp = await TroclyHttp.post(
+        '/reviews',
         body: jsonEncode({
           'meetingId': meetingId,
           'rating': rating,
@@ -119,13 +109,13 @@ class ReviewsController extends GetxController {
         return true;
       } else {
         final err = jsonDecode(resp.body);
-        errorMessage.value = err['message']?.toString() ??
+        errorMessage.value = TroclyHttp.extractErrorMessage(err) ??
             ArabicContentHelper.msg('Envoi impossible', 'تعذر الإرسال');
         Get.snackbar('error'.tr, errorMessage.value);
         return false;
       }
     } catch (e) {
-      errorMessage.value = e.toString();
+      errorMessage.value = TroclyHttp.networkErrorMessage();
       Get.snackbar(
         ArabicContentHelper.msg('Erreur réseau', 'خطأ في الشبكة'),
         ArabicContentHelper.msg(
@@ -144,9 +134,8 @@ class ReviewsController extends GetxController {
     if (userId.isEmpty) return;
     isLoading.value = true;
     try {
-      final resp = await http.get(
-        Uri.parse('$_apiUrl/reviews/user/$userId/stats'),
-        headers: _headers(),
+      final resp = await TroclyHttp.get(
+        '/reviews/user/${Uri.encodeComponent(userId)}/stats',
       );
       if (resp.statusCode == 200) {
         userStats.value = UserStatsModel.fromJson(jsonDecode(resp.body));

@@ -1,7 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
-import '../../../../core/constants/api_constants.dart';
+import '../../../../core/network/trocly_http.dart';
 import '../../../../core/i18n/app_translations.dart';
 import '../../../../core/theme/app_theme.dart';
 
@@ -53,13 +52,11 @@ Future<void> showVerifyCertificateDialog(BuildContext context) async {
                     if (ref.isEmpty) return;
                     setModalState(() => checking = true);
                     try {
-                      final res = await http
-                          .get(
-                            Uri.parse(
-                              '${ApiConstants.baseUrl}/meetings/verify/${Uri.encodeComponent(ref)}',
-                            ),
-                          )
-                          .timeout(const Duration(seconds: 15));
+                      final res = await TroclyHttp.get(
+                        '/meetings/verify/${Uri.encodeComponent(ref)}',
+                        auth: false,
+                        timeout: const Duration(seconds: 15),
+                      );
                       final data = jsonDecode(res.body);
                       if (res.statusCode == 200 && data['verified'] == true) {
                         final who = data['participantsMasked'] ??
