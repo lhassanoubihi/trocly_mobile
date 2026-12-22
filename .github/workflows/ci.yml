@@ -30,27 +30,7 @@ jobs:
         run: flutter pub get
 
       - name: Static Analysis
-        run: |
-          set +e
-          flutter analyze --no-fatal-infos > analyze.txt 2>&1
-          code=$?
-          set -e
-          python3 - <<'PYEOF'
-          import re
-          sev_map = {'error': 'error', 'warning': 'warning', 'info': 'notice'}
-          pat = re.compile(r'^\s*(error|warning|info)\s*\u2022\s*(.*?)\s*\u2022\s*(.*?):(\d+):(\d+)\s*\u2022\s*(\w+)\s*$')
-          emitted = 0
-          for line in open('analyze.txt', encoding='utf-8', errors='replace'):
-              m = pat.match(line.rstrip('\n'))
-              if not m:
-                  continue
-              sev, msg, fpath, lno, cno, code_name = m.groups()
-              msg = msg.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
-              print(f"::{sev_map[sev]} file={fpath},line={lno},col={cno}::{msg} [{code_name}]")
-              emitted += 1
-          print(f'analyzer diagnostics emitted: {emitted}')
-          PYEOF
-          exit $code
+        run: flutter analyze --no-fatal-infos
 
       - name: Run All Unit & Widget Tests
         run: flutter test
