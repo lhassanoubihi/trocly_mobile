@@ -414,7 +414,10 @@ class ListingsController extends GetxController {
 
       if (response.statusCode == 200 || response.statusCode == 201) {
         final data = TroclyHttp.tryDecodeJson(response.body);
-        final relativeUrl = data is Map ? data['data']?['url'] : null;
+        Object? relativeUrl;
+        if (data is Map && data['data'] is Map) {
+          relativeUrl = (data['data'] as Map)['url'];
+        }
         if (relativeUrl != null) {
           return relativeUrl.toString();
         }
