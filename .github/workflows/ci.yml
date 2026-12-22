@@ -30,7 +30,30 @@ jobs:
         run: flutter pub get
 
       - name: Static Analysis
-        run: flutter analyze --no-fatal-infos
+        run: |
+          flutter analyze --no-fatal-infos --machine > analyze-machine.jsonl || true
+          python3 - <<'PYEOF'
+          import json, os
+          ws = os.environ.get('GITHUB_WORKSPACE', '')
+          sev_map = {'ERROR': 'error', 'WARNING': 'warning', 'INFO': 'notice'}
+          for line in open('analyze-machine.jsonl'):
+              line = line.strip()
+              if not line.startswith('{'):
+                  continue
+              try:
+                  d = json.loads(line)
+              except Exception:
+                  continue
+              sev = sev_map.get(d.get('severity', ''), 'warning')
+              loc = d.get('location') or {}
+              fpath = loc.get('file') or ''
+              if ws and fpath.startswith(ws):
+                  fpath = fpath[len(ws) + 1:]
+              msg = (d.get('message') or '').replace('\n', ' ').replace('\r', ' ')
+              code = d.get('code') or d.get('type') or ''
+              print(f"::{sev} file={fpath},line={loc.get('line') or 1},col={loc.get('column') or 1}::{msg} [{code}]")
+          PYEOF
+          flutter analyze --no-fatal-infos
 
       - name: Run All Unit & Widget Tests
         run: flutter test
