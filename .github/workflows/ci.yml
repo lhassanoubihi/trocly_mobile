@@ -31,30 +31,26 @@ jobs:
 
       - name: Static Analysis
         run: |
-          flutter analyze --no-fatal-infos --machine > analyze-machine.jsonl || true
+          set +e
+          flutter analyze --no-fatal-infos > analyze.txt 2>&1
+          code=$?
+          set -e
           python3 - <<'PYEOF'
-          import os
-          ws = os.environ.get('GITHUB_WORKSPACE', '')
-          sev_map = {'ERROR': 'error', 'WARNING': 'warning', 'INFO': 'notice'}
-          for line in open('analyze-machine.jsonl'):
-              line = line.strip()
-              if not line or '|' not in line:
+          import re
+          sev_map = {'error': 'error', 'warning': 'warning', 'info': 'notice'}
+          pat = re.compile(r'^\s*(error|warning|info)\s*\u2022\s*(.*?)\s*\u2022\s*(.*?):(\d+):(\d+)\s*\u2022\s*(\w+)\s*$')
+          emitted = 0
+          for line in open('analyze.txt', encoding='utf-8', errors='replace'):
+              m = pat.match(line.rstrip('\n'))
+              if not m:
                   continue
-              parts = line.split('|')
-              if len(parts) < 7:
-                  print(f"::error::{line}")
-                  continue
-              sev = sev_map.get(parts[0].strip().upper(), 'warning')
-              code = parts[2].strip()
-              fpath = parts[3].strip()
-              if ws and fpath.startswith(ws):
-                  fpath = fpath[len(ws) + 1:]
-              lno = parts[4].strip() or '1'
-              cno = parts[5].strip() or '1'
-              msg = ' '.join(parts[6:]).replace('\n', ' ').replace('\r', ' ')
-              print(f"::{sev} file={fpath},line={lno},col={cno}::{msg} [{code}]")
+              sev, msg, fpath, lno, cno, code_name = m.groups()
+              msg = msg.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+              print(f"::{sev_map[sev]} file={fpath},line={lno},col={cno}::{msg} [{code_name}]")
+              emitted += 1
+          print(f'analyzer diagnostics emitted: {emitted}')
           PYEOF
-          flutter analyze --no-fatal-infos
+          exit $code
 
       - name: Run All Unit & Widget Tests
         run: flutter test
