@@ -36,14 +36,7 @@ jobs:
         run: flutter test
 
       - name: Build Release APK (connected to Live Cloud API)
-        run: |
-          set +e
-          flutter build apk --release --dart-define=API_URL=https://troclyapi-production.up.railway.app > /tmp/build.log 2>&1
-          code=$?
-          set -e
-          tail -n 300 /tmp/build.log | grep -iE "failure|error|exception|what went wrong|failed|caused by|e: " | tail -n 40 | while IFS= read -r l; do echo "::error::$(printf '%s' "$l" | sed 's/%/%25/g')"; done
-          echo "BUILD_EXIT_CODE=$code"
-          exit $code
+        run: flutter build apk --release --dart-define=API_URL=https://troclyapi-production.up.railway.app
 
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
