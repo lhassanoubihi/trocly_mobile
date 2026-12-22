@@ -1,6 +1,6 @@
 import 'dart:convert';
 import 'package:get/get.dart';
-import 'package:http/http.dart' as http;
+import '../core/network/trocly_http.dart';
 import 'auth_controller.dart';
 import 'listings_controller.dart';
 import '../core/constants/api_constants.dart';
@@ -159,31 +159,22 @@ class OffersController extends GetxController {
   final isLoading = false.obs;
   final errorMessage = ''.obs;
 
-  String get _apiUrl => ApiConstants.baseUrl;
   AuthController get _auth => Get.find<AuthController>();
 
-  Map<String, String> _headers() {
-    final token = _auth.authToken.value;
-    return {
-      'Content-Type': 'application/json',
-      if (token.isNotEmpty) 'Authorization': 'Bearer $token',
-    };
-  }
 
   Future<void> fetchReceivedOffers([String? _]) async {
     if (_auth.authToken.value.isEmpty) return;
     isLoading.value = true;
     try {
-      final resp = await http.get(
-        Uri.parse('$_apiUrl/offers/user/received'),
-        headers: _headers(),
+      final resp = await TroclyHttp.get(
+        '/offers/user/received',
       );
       if (resp.statusCode == 200) {
         final List data = jsonDecode(resp.body);
         receivedOffers.value = data.map((o) => OfferModel.fromJson(o)).toList();
       }
     } catch (e) {
-      errorMessage.value = e.toString();
+      errorMessage.value = TroclyHttp.networkErrorMessage();
     } finally {
       isLoading.value = false;
     }
@@ -193,16 +184,15 @@ class OffersController extends GetxController {
     if (_auth.authToken.value.isEmpty) return;
     isLoading.value = true;
     try {
-      final resp = await http.get(
-        Uri.parse('$_apiUrl/offers/user/sent'),
-        headers: _headers(),
+      final resp = await TroclyHttp.get(
+        '/offers/user/sent',
       );
       if (resp.statusCode == 200) {
         final List data = jsonDecode(resp.body);
         sentOffers.value = data.map((o) => OfferModel.fromJson(o)).toList();
       }
     } catch (e) {
-      errorMessage.value = e.toString();
+      errorMessage.value = TroclyHttp.networkErrorMessage();
     } finally {
       isLoading.value = false;
     }
@@ -212,9 +202,8 @@ class OffersController extends GetxController {
   Future<OfferModel?> fetchOfferById(String offerId) async {
     if (_auth.authToken.value.isEmpty) return null;
     try {
-      final resp = await http.get(
-        Uri.parse('$_apiUrl/offers/$offerId'),
-        headers: _headers(),
+      final resp = await TroclyHttp.get(
+        '/offers/${Uri.encodeComponent(offerId)}',
       );
       if (resp.statusCode == 200) {
         return OfferModel.fromJson(jsonDecode(resp.body));
@@ -245,9 +234,8 @@ class OffersController extends GetxController {
     isLoading.value = true;
     errorMessage.value = '';
     try {
-      final resp = await http.post(
-        Uri.parse('$_apiUrl/offers'),
-        headers: _headers(),
+      final resp = await TroclyHttp.post(
+        '/offers',
         body: jsonEncode({
           'targetListingId': targetListingId,
           'offeringListingIds': offeringListingIds,
@@ -260,13 +248,13 @@ class OffersController extends GetxController {
         return offer;
       } else {
         final err = jsonDecode(resp.body);
-        errorMessage.value = err['message']?.toString() ??
+        errorMessage.value = TroclyHttp.extractErrorMessage(err) ??
             ArabicContentHelper.msg('Envoi impossible', 'تعذر الإرسال');
         Get.snackbar('error'.tr, errorMessage.value);
         return null;
       }
     } catch (e) {
-      errorMessage.value = e.toString();
+      errorMessage.value = TroclyHttp.networkErrorMessage();
       Get.snackbar(
         ArabicContentHelper.msg('Erreur réseau', 'خطأ في الشبكة'),
         ArabicContentHelper.msg(
@@ -284,9 +272,8 @@ class OffersController extends GetxController {
   Future<bool> acceptOffer(String offerId, [String? _]) async {
     isLoading.value = true;
     try {
-      final resp = await http.patch(
-        Uri.parse('$_apiUrl/offers/$offerId/accept'),
-        headers: _headers(),
+      final resp = await TroclyHttp.patch(
+        '/offers/${Uri.encodeComponent(offerId)}/accept',
       );
       if (resp.statusCode == 200) {
         Get.snackbar(
@@ -301,7 +288,7 @@ class OffersController extends GetxController {
         final err = jsonDecode(resp.body);
         Get.snackbar(
           'error'.tr,
-          err['message']?.toString() ??
+          TroclyHttp.extractErrorMessage(err) ??
               ArabicContentHelper.msg('Action impossible', 'تعذر تنفيذ العملية'),
         );
         return false;
@@ -309,7 +296,7 @@ class OffersController extends GetxController {
     } catch (e) {
       Get.snackbar(
         ArabicContentHelper.msg('Erreur réseau', 'خطأ في الشبكة'),
-        e.toString(),
+        TroclyHttp.networkErrorMessage(),
       );
       return false;
     } finally {
@@ -321,9 +308,8 @@ class OffersController extends GetxController {
   Future<bool> rejectOffer(String offerId, [String? _]) async {
     isLoading.value = true;
     try {
-      final resp = await http.patch(
-        Uri.parse('$_apiUrl/offers/$offerId/reject'),
-        headers: _headers(),
+      final resp = await TroclyHttp.patch(
+        '/offers/${Uri.encodeComponent(offerId)}/reject',
       );
       if (resp.statusCode == 200) {
         Get.snackbar(
@@ -338,7 +324,7 @@ class OffersController extends GetxController {
         final err = jsonDecode(resp.body);
         Get.snackbar(
           'error'.tr,
-          err['message']?.toString() ??
+          TroclyHttp.extractErrorMessage(err) ??
               ArabicContentHelper.msg('Action impossible', 'تعذر تنفيذ العملية'),
         );
         return false;
@@ -346,7 +332,7 @@ class OffersController extends GetxController {
     } catch (e) {
       Get.snackbar(
         ArabicContentHelper.msg('Erreur réseau', 'خطأ في الشبكة'),
-        e.toString(),
+        TroclyHttp.networkErrorMessage(),
       );
       return false;
     } finally {
@@ -364,9 +350,8 @@ class OffersController extends GetxController {
   }) async {
     isLoading.value = true;
     try {
-      final resp = await http.post(
-        Uri.parse('$_apiUrl/offers/$originalOfferId/counter'),
-        headers: _headers(),
+      final resp = await TroclyHttp.post(
+        '/offers/${Uri.encodeComponent(originalOfferId)}/counter',
         body: jsonEncode({
           'counterListingIds': counterListingIds,
           'soultePossible': soultePossible,
@@ -389,7 +374,7 @@ class OffersController extends GetxController {
         final err = jsonDecode(resp.body);
         Get.snackbar(
           'error'.tr,
-          err['message']?.toString() ??
+          TroclyHttp.extractErrorMessage(err) ??
               ArabicContentHelper.msg('Envoi impossible', 'تعذر الإرسال'),
         );
         return null;
@@ -397,7 +382,7 @@ class OffersController extends GetxController {
     } catch (e) {
       Get.snackbar(
         ArabicContentHelper.msg('Erreur réseau', 'خطأ في الشبكة'),
-        e.toString(),
+        TroclyHttp.networkErrorMessage(),
       );
       return null;
     } finally {

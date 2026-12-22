@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
-import 'package:http/http.dart' as http;
+import '../core/network/trocly_http.dart';
 import 'package:http_parser/http_parser.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -233,8 +233,25 @@ class ListingsController extends GetxController {
   var currentPage = 1.obs;
   var hasMore = true.obs;
 
+  /// Server-side matching count from `GET /listings` (`{total}`), used for
+  /// pagination instead of deriving `hasMore` from the local page length.
+  final totalListings = 0.obs;
+
+  // --- Centralized feed query state: page 1 establishes it, pagination
+  // reuses it, so infinite scroll always keeps the same filters. ---
+  int? _feedCityId;
+  String? _feedCategory;
+  String? _feedCondition;
+  double? _feedMinValue;
+  double? _feedMaxValue;
+  String? _feedSearch;
+
+  /// Incremented on every fetch; responses from older generations are
+  /// discarded so fast filter changes cannot resurrect stale results.
+  int _feedGeneration = 0;
+
   var selectedCity = 'Meknès'.obs;
-  var selectedCityId = Rxn<int>(1);
+  var selectedCityId = Rxn<int>(); // resolved from auth seed, then GET /cities
   var selectedCategory = ''.obs;
   var selectedGenderFilter = ''.obs;
   var selectedSizeFilter = ''.obs;
@@ -287,41 +304,96 @@ class ListingsController extends GetxController {
   var errorMessage = ''.obs;
   final isShowingCachedFeed = false.obs;
 
-  final client = http.Client();
-
-  Map<String, String> _getAuthHeaders() {
-    final authController = Get.find<AuthController>();
-    final token = authController.authToken.value;
-    final headers = <String, String>{
-      'Content-Type': 'application/json',
-    };
-    if (token.isNotEmpty) {
-      headers['Authorization'] = 'Bearer $token';
+  String get _cacheUserId {
+    if (Get.isRegistered<AuthController>()) {
+      final uid = Get.find<AuthController>().userId.value.trim();
+      if (uid.isNotEmpty) return uid;
     }
-    return headers;
+    return 'guest';
   }
+
+  /// Offline feed cache is namespaced by user + city so it never leaks
+  /// across accounts or bleeds one city's feed into another.
+  String _feedCacheKey({int? cityId, bool allCities = false}) =>
+      'trocly_cached_feed_v1_${_cacheUserId}_${allCities ? 'all' : (cityId?.toString() ?? 'unresolved')}';
+
+  /// Removes every offline feed cache entry (all users/cities + legacy key).
+  Future<void> clearFeedCaches() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      for (final key in prefs.getKeys()) {
+        if (key == 'trocly_cached_feed' ||
+            key.startsWith('trocly_cached_feed_')) {
+          await prefs.remove(key);
+        }
+      }
+    } catch (_) {}
+  }
+
+  static String _normalizeCityName(String name) {
+    const accents = {
+      'à': 'a', 'â': 'a', 'ä': 'a',
+      'é': 'e', 'è': 'e', 'ê': 'e', 'ë': 'e',
+      'î': 'i', 'ï': 'i',
+      'ô': 'o', 'ö': 'o',
+      'ù': 'u', 'û': 'u', 'ü': 'u',
+      'ç': 'c',
+    };
+    return name
+        .trim()
+        .toLowerCase()
+        .split('')
+        .map((ch) => accents[ch] ?? ch)
+        .join();
+  }
+
+  /// Resolves a city name to its server id (live catalog first, then the
+  /// static auth map) with accent-insensitive matching. Null when unknown.
+  int? _resolveCityId(String name) {
+    final exact = cities.firstWhereOrNull((c) => c.name == name);
+    if (exact != null) return exact.id;
+    final normalized = _normalizeCityName(name);
+    final byCatalog = cities
+        .firstWhereOrNull((c) => _normalizeCityName(c.name) == normalized);
+    if (byCatalog != null) return byCatalog.id;
+    for (final entry in AuthController.cityIdMap.entries) {
+      if (_normalizeCityName(entry.key) == normalized) return entry.value;
+    }
+    return null;
+  }
+
+  /// Seeds the feed city from the authenticated user's saved city (auth
+  /// default for guests) instead of hard-coding Meknès / id 1.
+  void _seedCityFromAuth() {
+    if (!Get.isRegistered<AuthController>()) return;
+    final authCity = Get.find<AuthController>().selectedCity.value.trim();
+    if (authCity.isNotEmpty) {
+      selectedCity.value = authCity;
+      selectedCityId.value = _resolveCityId(authCity) ??
+          AuthController.cityIdMap[authCity];
+    }
+  }
+
+
 
   @override
   void onInit() {
     super.onInit();
+    _seedCityFromAuth();
     _restoreCachedFeed();
-    fetchCities();
     fetchCategories();
     fetchConditions();
-    fetchListings();
+    _bootstrapFeed();
+  }
+
+  Future<void> _bootstrapFeed() async {
+    await fetchCities();
+    await fetchListings();
   }
 
   /// Upload une photo sélectionnée sur le backend
   Future<String?> uploadImage(XFile file) async {
     try {
-      final authController = Get.find<AuthController>();
-      final uri = Uri.parse('$apiUrl/upload/image');
-      final request = http.MultipartRequest('POST', uri);
-
-      if (authController.authToken.value.isNotEmpty) {
-        request.headers['Authorization'] = 'Bearer ${authController.authToken.value}';
-      }
-
       final bytes = await file.readAsBytes();
       final name = file.name.isNotEmpty ? file.name : 'photo.jpg';
 
@@ -333,35 +405,36 @@ class ListingsController extends GetxController {
         contentType = MediaType('image', 'webp');
       }
 
-      final multipartFile = http.MultipartFile.fromBytes(
-        'file',
-        bytes,
+      final response = await TroclyHttp.postMultipart(
+        '/upload/image',
+        bytes: bytes,
         filename: name,
         contentType: contentType,
       );
-      request.files.add(multipartFile);
-
-      final streamedResponse = await request.send();
-      final response = await http.Response.fromStream(streamedResponse);
 
       if (response.statusCode == 200 || response.statusCode == 201) {
-        final data = jsonDecode(response.body);
-        final relativeUrl = data['data']?['url'];
+        final data = TroclyHttp.tryDecodeJson(response.body);
+        Object? relativeUrl;
+        if (data is Map && data['data'] is Map) {
+          relativeUrl = (data['data'] as Map)['url'];
+        }
         if (relativeUrl != null) {
           return relativeUrl.toString();
         }
+        errorMessage.value = ArabicContentHelper.msg(
+          'Réponse du serveur illisible.',
+          'رد غير صالح من الخادم.',
+        );
       } else {
         debugPrint('Upload failed with status: ${response.statusCode}, body: ${response.body}');
-        String readable = 'Erreur serveur (${response.statusCode})';
-        try {
-          final err = jsonDecode(response.body);
-          if (err is Map) {
-            final isAr = ArabicContentHelper.isArabic;
-            readable = (isAr && err['messageAr'] != null && err['messageAr'].toString().isNotEmpty)
-                ? err['messageAr'].toString()
-                : (err['message']?.toString() ?? readable);
-          }
-        } catch (_) {}
+        final readable = TroclyHttp.errorMessageFromResponse(
+              response,
+              fallback: ArabicContentHelper.msg(
+                'Erreur serveur (${response.statusCode})',
+                'خطأ في الخادم (${response.statusCode})',
+              ),
+            ) ??
+            '';
         errorMessage.value = readable;
         Get.snackbar(
           ArabicContentHelper.isArabic ? 'تم رفض الصورة' : 'Image refusée (Modération IA)',
@@ -373,7 +446,7 @@ class ListingsController extends GetxController {
       }
     } catch (e) {
       debugPrint('Error uploadImage: $e');
-      errorMessage.value = 'Erreur réseau: $e';
+      errorMessage.value = TroclyHttp.networkErrorMessage();
     }
     return null;
   }
@@ -381,17 +454,17 @@ class ListingsController extends GetxController {
   /// Récupération dynamique des villes (Story B5)
   Future<void> fetchCities() async {
     try {
-      final response = await client.get(Uri.parse('$apiUrl/cities'));
+      final response = await TroclyHttp.get('/cities');
       if (response.statusCode == 200) {
         final List data = jsonDecode(response.body);
         cities.value = data.map((c) => CityModel.fromJson(c)).toList();
         if (cities.isNotEmpty) {
-          final found = cities.firstWhereOrNull((c) => c.name == selectedCity.value);
-          if (found != null) {
-            selectedCityId.value = found.id;
-          } else {
-            selectedCity.value = cities.first.name;
-            selectedCityId.value = cities.first.id;
+          // Resolve the selected city (seeded from auth) against the server
+          // catalog. If unknown, keep the name and leave the id unresolved
+          // rather than silently switching to a different city.
+          final resolvedId = _resolveCityId(selectedCity.value);
+          if (resolvedId != null) {
+            selectedCityId.value = resolvedId;
           }
         }
       }
@@ -403,7 +476,7 @@ class ListingsController extends GetxController {
   /// Récupération des catégories
   Future<void> fetchCategories() async {
     try {
-      final response = await client.get(Uri.parse('$apiUrl/listings/meta/categories'));
+      final response = await TroclyHttp.get('/listings/meta/categories');
       if (response.statusCode == 200) {
         final List data = jsonDecode(response.body);
         categories.value = List<String>.from(data);
@@ -416,7 +489,7 @@ class ListingsController extends GetxController {
   /// Récupération des conditions
   Future<void> fetchConditions() async {
     try {
-      final response = await client.get(Uri.parse('$apiUrl/listings/meta/conditions'));
+      final response = await TroclyHttp.get('/listings/meta/conditions');
       if (response.statusCode == 200) {
         final List data = jsonDecode(response.body);
         conditions.value = List<String>.from(data);
@@ -427,6 +500,12 @@ class ListingsController extends GetxController {
   }
 
   /// Story A1 / B4 - Récupération filtrée du feed
+  ///
+  /// Page 1 establishes the centralized query state; later pages reuse it.
+  /// A generation counter discards stale responses when filters change
+  /// mid-flight. The JWT is sent when available (optional auth) so the API
+  /// excludes blocked users server-side; pagination uses the API `total`
+  /// instead of the locally filtered page length.
   Future<void> fetchListings({
     int? cityId,
     bool allCities = false,
@@ -438,49 +517,101 @@ class ListingsController extends GetxController {
     int page = 1,
     int limit = 20,
   }) async {
+    final generation = ++_feedGeneration;
     isLoading.value = true;
     errorMessage.value = '';
 
     try {
+      final int? effectiveCityId;
+      final String? effectiveCategory;
+      final String? effectiveCondition;
+      final double? effectiveMinValue;
+      final double? effectiveMaxValue;
+      final String? effectiveSearch;
+
+      if (page == 1) {
+        effectiveCityId =
+            allCities ? null : (cityId ?? selectedCityId.value);
+        final rawCategory = category ??
+            (selectedCategory.value.isNotEmpty
+                ? selectedCategory.value
+                : null);
+        effectiveCategory = (rawCategory == null ||
+                rawCategory.isEmpty ||
+                rawCategory == 'Tous')
+            ? null
+            : rawCategory;
+        effectiveCondition =
+            (condition != null && condition.isNotEmpty) ? condition : null;
+        effectiveMinValue = minValue;
+        effectiveMaxValue = maxValue;
+        effectiveSearch =
+            (search != null && search.isNotEmpty) ? search : null;
+
+        _feedCityId = effectiveCityId;
+        _feedCategory = effectiveCategory;
+        _feedCondition = effectiveCondition;
+        _feedMinValue = effectiveMinValue;
+        _feedMaxValue = effectiveMaxValue;
+        _feedSearch = effectiveSearch;
+      } else {
+        effectiveCityId = _feedCityId;
+        effectiveCategory = _feedCategory;
+        effectiveCondition = _feedCondition;
+        effectiveMinValue = _feedMinValue;
+        effectiveMaxValue = _feedMaxValue;
+        effectiveSearch = _feedSearch;
+      }
+
       final queryParams = <String, String>{
         'page': page.toString(),
         'limit': limit.toString(),
+        if (effectiveCityId != null) 'cityId': effectiveCityId.toString(),
+        if (effectiveCategory != null) 'category': effectiveCategory,
+        if (effectiveCondition != null) 'condition': effectiveCondition,
+        if (effectiveMinValue != null)
+          'minValue': effectiveMinValue.toString(),
+        if (effectiveMaxValue != null)
+          'maxValue': effectiveMaxValue.toString(),
+        if (effectiveSearch != null) 'search': effectiveSearch,
       };
 
-      if (!allCities) {
-        final effectiveCityId = cityId ?? selectedCityId.value;
-        if (effectiveCityId != null) {
-          queryParams['cityId'] = effectiveCityId.toString();
-        }
-      }
+      final response =
+          await TroclyHttp.get('/listings', queryParameters: queryParams);
 
-      final effectiveCategory = category ?? (selectedCategory.value.isNotEmpty ? selectedCategory.value : null);
-      if (effectiveCategory != null && effectiveCategory.isNotEmpty && effectiveCategory != 'Tous') {
-        queryParams['category'] = effectiveCategory;
-      }
-
-      if (condition != null && condition.isNotEmpty) queryParams['condition'] = condition;
-      if (minValue != null) queryParams['minValue'] = minValue.toString();
-      if (maxValue != null) queryParams['maxValue'] = maxValue.toString();
-      if (search != null && search.isNotEmpty) queryParams['search'] = search;
-
-      final uri = Uri.parse('$apiUrl/listings').replace(queryParameters: queryParams);
-      final response = await client.get(uri);
+      // A newer request superseded this one: discard stale results.
+      if (generation != _feedGeneration) return;
 
       if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        final listingsData = (data['listings'] as List?) ?? [];
+        final data = TroclyHttp.tryDecodeJson(response.body);
+        final listingsData =
+            data is Map && data['listings'] is List
+                ? data['listings'] as List
+                : <dynamic>[];
+        final totalRaw = data is Map ? data['total'] : null;
+        final total =
+            totalRaw is int ? totalRaw : int.tryParse(totalRaw?.toString() ?? '');
         final parsed = listingsData
-            .map((l) => ListingModel.fromJson(l))
+            .whereType<Map>()
+            .map((l) => ListingModel.fromJson(Map<String, dynamic>.from(l)))
             .where((l) => !blockedUserIds.contains(l.userId))
             .toList();
         if (page == 1) {
           listings.value = parsed;
           isShowingCachedFeed.value = false;
-          if (search == null && condition == null && (category == null || category == 'Tous')) {
+          if (effectiveSearch == null &&
+              effectiveCondition == null &&
+              effectiveCategory == null &&
+              effectiveMinValue == null &&
+              effectiveMaxValue == null) {
             try {
               final prefs = await SharedPreferences.getInstance();
-              await prefs.setString('trocly_cached_feed', jsonEncode(listingsData.take(20).toList()));
+              await prefs.setString(
+                _feedCacheKey(
+                    cityId: effectiveCityId,
+                    allCities: effectiveCityId == null),
+                jsonEncode(listingsData.take(20).toList()),
+              );
             } catch (_) {}
           }
         } else {
@@ -488,17 +619,32 @@ class ListingsController extends GetxController {
           listings.addAll(parsed.where((p) => !existingIds.contains(p.id)));
         }
         currentPage.value = page;
-        hasMore.value = parsed.length >= limit;
+        if (total != null) {
+          totalListings.value = total;
+          hasMore.value = page * limit < total;
+        } else {
+          hasMore.value = listingsData.length >= limit;
+        }
       } else {
-        errorMessage.value = 'Échec du chargement des annonces';
+        errorMessage.value = TroclyHttp.errorMessageFromResponse(
+              response,
+              fallback: ArabicContentHelper.msg(
+                'Échec du chargement des annonces',
+                'تعذّر تحميل الإعلانات',
+              ),
+            ) ??
+            '';
       }
     } catch (e) {
-      errorMessage.value = 'Erreur réseau: $e';
+      if (generation != _feedGeneration) return;
+      errorMessage.value = TroclyHttp.networkErrorMessage();
       if (page == 1 && listings.isEmpty) {
         await _restoreCachedFeed();
       }
     } finally {
-      isLoading.value = false;
+      if (generation == _feedGeneration) {
+        isLoading.value = false;
+      }
     }
   }
 
@@ -508,17 +654,23 @@ class ListingsController extends GetxController {
   Future<void> _restoreCachedFeed() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString('trocly_cached_feed');
+      final allCities = selectedCity.value == 'Toutes les villes' ||
+          selectedCity.value == 'كل المدن';
+      final raw = prefs.getString(
+        _feedCacheKey(cityId: selectedCityId.value, allCities: allCities),
+      );
       if (raw != null && raw.isNotEmpty) {
-        final List decoded = jsonDecode(raw);
-        final restored = decoded
-            .whereType<Map>()
-            .map((e) => ListingModel.fromJson(Map<String, dynamic>.from(e)))
-            .where((l) => !blockedUserIds.contains(l.userId))
-            .toList();
-        if (restored.isNotEmpty) {
-          listings.value = restored;
-          isShowingCachedFeed.value = true;
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          final restored = decoded
+              .whereType<Map>()
+              .map((e) => ListingModel.fromJson(Map<String, dynamic>.from(e)))
+              .where((l) => !blockedUserIds.contains(l.userId))
+              .toList();
+          if (restored.isNotEmpty) {
+            listings.value = restored;
+            isShowingCachedFeed.value = true;
+          }
         }
       }
     } catch (_) {}
@@ -529,9 +681,8 @@ class ListingsController extends GetxController {
     String? category,
   }) async {
     try {
-      final resp = await client.post(
-        Uri.parse('$apiUrl/listings/ai-suggest'),
-        headers: _getAuthHeaders(),
+      final resp = await TroclyHttp.post(
+        '/listings/ai-suggest',
         body: jsonEncode({
           'title': title.trim(),
           if (category != null && category.isNotEmpty) 'category': category,
@@ -548,8 +699,8 @@ class ListingsController extends GetxController {
 
   Future<List<ListingModel>> fetchSimilarListings(String listingId) async {
     try {
-      final resp = await client.get(
-        Uri.parse('$apiUrl/listings/$listingId/similar?limit=6'),
+      final resp = await TroclyHttp.get(
+        '/listings/${Uri.encodeComponent(listingId)}/similar?limit=6',
       );
       if (resp.statusCode == 200) {
         final List data = jsonDecode(resp.body);
@@ -573,9 +724,8 @@ class ListingsController extends GetxController {
       return;
     }
     try {
-      final resp = await client.get(
-        Uri.parse('$apiUrl/users/me/blocked'),
-        headers: _getAuthHeaders(),
+      final resp = await TroclyHttp.get(
+        '/users/me/blocked',
       );
       if (resp.statusCode == 200) {
         final List data = jsonDecode(resp.body);
@@ -596,9 +746,8 @@ class ListingsController extends GetxController {
 
   Future<bool> blockUser(String targetUserId, {String? displayName}) async {
     try {
-      final resp = await client.post(
-        Uri.parse('$apiUrl/users/$targetUserId/block'),
-        headers: _getAuthHeaders(),
+      final resp = await TroclyHttp.post(
+        '/users/${Uri.encodeComponent(targetUserId)}/block',
       );
       if (resp.statusCode == 200 || resp.statusCode == 201) {
         blockedUserIds.add(targetUserId);
@@ -614,9 +763,8 @@ class ListingsController extends GetxController {
 
   Future<bool> unblockUser(String targetUserId) async {
     try {
-      final resp = await client.delete(
-        Uri.parse('$apiUrl/users/$targetUserId/block'),
-        headers: _getAuthHeaders(),
+      final resp = await TroclyHttp.delete(
+        '/users/${Uri.encodeComponent(targetUserId)}/block',
       );
       if (resp.statusCode == 200 || resp.statusCode == 204) {
         blockedUserIds.remove(targetUserId);
@@ -648,9 +796,8 @@ class ListingsController extends GetxController {
       return;
     }
     try {
-      final resp = await client.get(
-        Uri.parse('$apiUrl/listings/matches?limit=8'),
-        headers: _getAuthHeaders(),
+      final resp = await TroclyHttp.get(
+        '/listings/matches?limit=8',
       );
       if (resp.statusCode == 200) {
         final List data = jsonDecode(resp.body);
@@ -668,14 +815,11 @@ class ListingsController extends GetxController {
         cityName == 'all') {
       selectedCity.value = 'Toutes les villes';
       selectedCityId.value = null;
-      fetchListings(cityId: null);
+      fetchListings(allCities: true);
       return;
     }
     selectedCity.value = cityName;
-    final found = cities.firstWhereOrNull((c) => c.name == cityName);
-    if (found != null) {
-      selectedCityId.value = found.id;
-    }
+    selectedCityId.value = _resolveCityId(cityName);
     fetchListings(cityId: selectedCityId.value);
   }
 
@@ -712,10 +856,8 @@ class ListingsController extends GetxController {
     isLoading.value = true;
 
     try {
-      final headers = _getAuthHeaders();
-      final response = await client.post(
-        Uri.parse('$apiUrl/listings'),
-        headers: headers,
+      final response = await TroclyHttp.post(
+        '/listings',
         body: jsonEncode({
           'title': title,
           'description': description,
@@ -735,8 +877,11 @@ class ListingsController extends GetxController {
         return true;
       } else if (response.statusCode == 409) {
         final err = jsonDecode(response.body);
-        errorMessage.value = err['message']?.toString() ??
-            'Annonce similaire détectée : vous possédez déjà une annonce active identique.';
+        errorMessage.value = TroclyHttp.extractErrorMessage(err) ??
+            ArabicContentHelper.msg(
+              'Annonce similaire détectée : vous possédez déjà une annonce active identique.',
+              'تم اكتشاف إعلان مشابه: لديك إعلان نشط مطابق بالفعل.',
+            );
         return false;
       } else {
         String readable = ArabicContentHelper.isArabic
@@ -748,7 +893,7 @@ class ListingsController extends GetxController {
             final isAr = ArabicContentHelper.isArabic;
             readable = (isAr && err['messageAr'] != null && err['messageAr'].toString().isNotEmpty)
                 ? err['messageAr'].toString()
-                : (err['message']?.toString() ?? readable);
+                : (TroclyHttp.extractErrorMessage(err) ?? readable);
           }
         } catch (_) {}
         errorMessage.value = readable;
@@ -764,7 +909,7 @@ class ListingsController extends GetxController {
     } catch (e) {
       Get.snackbar(
         ArabicContentHelper.msg('Erreur réseau', 'خطأ في الشبكة'),
-        e.toString(),
+        TroclyHttp.networkErrorMessage(),
         backgroundColor: Colors.red,
         colorText: Colors.white,
       );
@@ -778,12 +923,12 @@ class ListingsController extends GetxController {
   Future<void> fetchMyListings({String? status}) async {
     isMyListingsLoading.value = true;
     try {
-      final headers = _getAuthHeaders();
-      var url = '$apiUrl/listings/user/my-listings';
-      if (status != null && status.isNotEmpty) {
-        url += '?status=$status';
-      }
-      final response = await client.get(Uri.parse(url), headers: headers);
+      final response = await TroclyHttp.get(
+        '/listings/user/my-listings',
+        queryParameters: {
+          if (status != null && status.isNotEmpty) 'status': status,
+        },
+      );
       if (response.statusCode == 200) {
         final List data = jsonDecode(response.body);
         myListings.value = data.map((l) => ListingModel.fromJson(l)).toList();
@@ -800,10 +945,8 @@ class ListingsController extends GetxController {
   /// Story B3 - Changer le statut d'une annonce (archiver / réactiver)
   Future<bool> changeListingStatus(String listingId, String newStatus) async {
     try {
-      final headers = _getAuthHeaders();
-      final response = await client.patch(
-        Uri.parse('$apiUrl/listings/$listingId/status'),
-        headers: headers,
+      final response = await TroclyHttp.patch(
+        '/listings/${Uri.encodeComponent(listingId)}/status',
         body: jsonEncode({'status': newStatus}),
       );
 
@@ -822,7 +965,7 @@ class ListingsController extends GetxController {
         final err = jsonDecode(response.body);
         Get.snackbar(
           'error'.tr,
-          err['message']?.toString() ??
+          TroclyHttp.extractErrorMessage(err) ??
               ArabicContentHelper.msg('Action impossible', 'تعذر تنفيذ العملية'),
         );
         return false;
@@ -830,7 +973,7 @@ class ListingsController extends GetxController {
     } catch (e) {
       Get.snackbar(
         ArabicContentHelper.msg('Erreur réseau', 'خطأ في الشبكة'),
-        e.toString(),
+        TroclyHttp.networkErrorMessage(),
       );
       return false;
     }
@@ -851,21 +994,18 @@ class ListingsController extends GetxController {
     isLoading.value = true;
     errorMessage.value = '';
     try {
-      int cityId = 1;
-      final found = cities.firstWhereOrNull((c) => c.name == city);
-      if (found != null) {
-        cityId = found.id;
-      }
+      final int cityId = _resolveCityId(city) ??
+          AuthController.cityIdMap[city] ??
+          selectedCityId.value ??
+          1;
 
       final combinedAttributes = Map<String, dynamic>.from(attributes);
       if (wishes.isNotEmpty) {
         combinedAttributes['wishes'] = wishes;
       }
 
-      final headers = _getAuthHeaders();
-      final response = await client.patch(
-        Uri.parse('$apiUrl/listings/$listingId'),
-        headers: headers,
+      final response = await TroclyHttp.patch(
+        '/listings/${Uri.encodeComponent(listingId)}',
         body: jsonEncode({
           'title': title,
           'description': description,
@@ -883,7 +1023,7 @@ class ListingsController extends GetxController {
         return true;
       } else {
         final err = jsonDecode(response.body);
-        errorMessage.value = err['message']?.toString() ??
+        errorMessage.value = TroclyHttp.extractErrorMessage(err) ??
             ArabicContentHelper.msg(
               'Modification impossible',
               'تعذر التعديل',
@@ -892,10 +1032,10 @@ class ListingsController extends GetxController {
         return false;
       }
     } catch (e) {
-      errorMessage.value = e.toString();
+      errorMessage.value = TroclyHttp.networkErrorMessage();
       Get.snackbar(
         ArabicContentHelper.msg('Erreur réseau', 'خطأ في الشبكة'),
-        e.toString(),
+        TroclyHttp.networkErrorMessage(),
       );
       return false;
     } finally {
@@ -906,9 +1046,8 @@ class ListingsController extends GetxController {
   /// Récupérer une annonce par son ID (deep link / retour après connexion)
   Future<ListingModel?> fetchListingById(String listingId) async {
     try {
-      final response = await client.get(
-        Uri.parse('$apiUrl/listings/$listingId'),
-        headers: _getAuthHeaders(),
+      final response = await TroclyHttp.get(
+        '/listings/${Uri.encodeComponent(listingId)}',
       );
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
@@ -929,9 +1068,8 @@ class ListingsController extends GetxController {
   }) async {
     errorMessage.value = '';
     try {
-      final resp = await client.post(
-        Uri.parse('$apiUrl/listings/ai-autofill'),
-        headers: _getAuthHeaders(),
+      final resp = await TroclyHttp.post(
+        '/listings/ai-autofill',
         body: jsonEncode({
           'imageBase64': base64Encode(bytes),
           'mimeType': mimeType,
@@ -944,9 +1082,9 @@ class ListingsController extends GetxController {
       final isAr = ArabicContentHelper.isArabic;
       errorMessage.value = (isAr && data['messageAr'] != null)
           ? data['messageAr'].toString()
-          : (data['message']?.toString() ?? 'Analyse IA impossible');
+          : (TroclyHttp.extractErrorMessage(data) ?? 'Analyse IA impossible');
     } catch (e) {
-      errorMessage.value = 'Erreur réseau: $e';
+      errorMessage.value = ArabicContentHelper.msg('Erreur réseau. Vérifiez votre connexion Internet.', 'خطأ في الشبكة. تحقق من اتصالك بالإنترنت.');
     }
     return null;
   }
@@ -954,10 +1092,8 @@ class ListingsController extends GetxController {
   /// Story B3 - Supprimer une annonce
   Future<bool> deleteListing(String listingId) async {
     try {
-      final headers = _getAuthHeaders();
-      final response = await client.delete(
-        Uri.parse('$apiUrl/listings/$listingId'),
-        headers: headers,
+      final response = await TroclyHttp.delete(
+        '/listings/${Uri.encodeComponent(listingId)}',
       );
 
       if (response.statusCode == 200) {
@@ -975,7 +1111,7 @@ class ListingsController extends GetxController {
         final err = jsonDecode(response.body);
         Get.snackbar(
           'error'.tr,
-          err['message']?.toString() ??
+          TroclyHttp.extractErrorMessage(err) ??
               ArabicContentHelper.msg('Suppression impossible', 'تعذر الحذف'),
         );
         return false;
@@ -983,7 +1119,7 @@ class ListingsController extends GetxController {
     } catch (e) {
       Get.snackbar(
         ArabicContentHelper.msg('Erreur réseau', 'خطأ في الشبكة'),
-        e.toString(),
+        TroclyHttp.networkErrorMessage(),
       );
       return false;
     }
@@ -1001,11 +1137,10 @@ class ListingsController extends GetxController {
     required Map<String, dynamic> attributes,
     required List<String> wishes,
   }) async {
-    int cityId = 1;
-    final found = cities.firstWhereOrNull((c) => c.name == city);
-    if (found != null) {
-      cityId = found.id;
-    }
+    final int cityId = _resolveCityId(city) ??
+        AuthController.cityIdMap[city] ??
+        selectedCityId.value ??
+        1;
 
     final combinedAttributes = Map<String, dynamic>.from(attributes);
     if (wishes.isNotEmpty) {

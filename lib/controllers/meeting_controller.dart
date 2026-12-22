@@ -1,9 +1,8 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
-import 'package:http/http.dart' as http;
+import '../core/network/trocly_http.dart';
 import 'auth_controller.dart';
-import '../core/constants/api_constants.dart';
 import '../core/i18n/app_translations.dart';
 
 class MeetingModel {
@@ -138,9 +137,8 @@ class MeetingController extends GetxController {
   Future<MeetingModel?> fetchOfferMeeting(String offerId) async {
     if (_auth.authToken.value.isEmpty || offerId.isEmpty) return null;
     try {
-      final resp = await http.get(
-        Uri.parse('$_apiUrl/meetings/offer/$offerId'),
-        headers: _headers(),
+      final resp = await TroclyHttp.get(
+        '/meetings/offer/${Uri.encodeComponent(offerId)}',
       );
       if (resp.statusCode == 200) {
         final List data = jsonDecode(resp.body);
@@ -187,16 +185,8 @@ class MeetingController extends GetxController {
     }
   }
 
-  String get _apiUrl => ApiConstants.baseUrl;
   AuthController get _auth => Get.find<AuthController>();
 
-  Map<String, String> _headers() {
-    final token = _auth.authToken.value;
-    return {
-      'Content-Type': 'application/json',
-      if (token.isNotEmpty) 'Authorization': 'Bearer $token',
-    };
-  }
 
   /// D1 - Propose a meeting (place + scheduledAt)
   Future<MeetingModel?> proposeMeeting({
@@ -208,9 +198,8 @@ class MeetingController extends GetxController {
     isLoading.value = true;
     errorMessage.value = '';
     try {
-      final resp = await http.post(
-        Uri.parse('$_apiUrl/meetings'),
-        headers: _headers(),
+      final resp = await TroclyHttp.post(
+        '/meetings',
         body: jsonEncode({
           'offerId': offerId,
           'proposedLocation': place,
@@ -229,7 +218,7 @@ class MeetingController extends GetxController {
         return meeting;
       } else {
         final err = jsonDecode(resp.body);
-        errorMessage.value = err['message']?.toString() ??
+        errorMessage.value = TroclyHttp.extractErrorMessage(err) ??
             ArabicContentHelper.msg(
               'Erreur lors de la création',
               'خطأ أثناء الإنشاء',
@@ -238,7 +227,7 @@ class MeetingController extends GetxController {
         return null;
       }
     } catch (e) {
-      errorMessage.value = e.toString();
+      errorMessage.value = TroclyHttp.networkErrorMessage();
       Get.snackbar(
         ArabicContentHelper.msg('Erreur réseau', 'خطأ في الشبكة'),
         ArabicContentHelper.msg(
@@ -256,9 +245,8 @@ class MeetingController extends GetxController {
     if (_auth.authToken.value.isEmpty) return;
     isLoading.value = true;
     try {
-      final resp = await http.get(
-        Uri.parse('$_apiUrl/meetings/my-meetings'),
-        headers: _headers(),
+      final resp = await TroclyHttp.get(
+        '/meetings/my-meetings',
       );
       if (resp.statusCode == 200) {
         final List list = jsonDecode(resp.body);
@@ -275,9 +263,8 @@ class MeetingController extends GetxController {
     isLoading.value = true;
     errorMessage.value = '';
     try {
-      final resp = await http.get(
-        Uri.parse('$_apiUrl/meetings/$meetingId'),
-        headers: _headers(),
+      final resp = await TroclyHttp.get(
+        '/meetings/${Uri.encodeComponent(meetingId)}',
       );
       if (resp.statusCode == 200) {
         final meeting = MeetingModel.fromJson(jsonDecode(resp.body));
@@ -300,9 +287,8 @@ class MeetingController extends GetxController {
     isLoading.value = true;
     errorMessage.value = '';
     try {
-      final resp = await http.post(
-        Uri.parse('$_apiUrl/meetings/$meetingId/accept'),
-        headers: _headers(),
+      final resp = await TroclyHttp.post(
+        '/meetings/${Uri.encodeComponent(meetingId)}/accept',
       );
       if (resp.statusCode == 200 || resp.statusCode == 201) {
         final meeting = MeetingModel.fromJson(jsonDecode(resp.body));
@@ -312,7 +298,7 @@ class MeetingController extends GetxController {
         return meeting;
       } else {
         final err = jsonDecode(resp.body);
-        errorMessage.value = err['message']?.toString() ??
+        errorMessage.value = TroclyHttp.extractErrorMessage(err) ??
             ArabicContentHelper.msg('Action impossible', 'تعذر تنفيذ العملية');
         Get.snackbar('error'.tr, errorMessage.value);
         return null;
@@ -320,7 +306,7 @@ class MeetingController extends GetxController {
     } catch (e) {
       Get.snackbar(
         ArabicContentHelper.msg('Erreur réseau', 'خطأ في الشبكة'),
-        e.toString(),
+        TroclyHttp.networkErrorMessage(),
       );
       return null;
     } finally {
@@ -333,9 +319,8 @@ class MeetingController extends GetxController {
     isLoading.value = true;
     errorMessage.value = '';
     try {
-      final resp = await http.post(
-        Uri.parse('$_apiUrl/meetings/$meetingId/cancel'),
-        headers: _headers(),
+      final resp = await TroclyHttp.post(
+        '/meetings/${Uri.encodeComponent(meetingId)}/cancel',
         body: jsonEncode({
           if (reason != null && reason.trim().isNotEmpty) 'reason': reason.trim(),
         }),
@@ -349,7 +334,7 @@ class MeetingController extends GetxController {
         return meeting;
       } else {
         final err = jsonDecode(resp.body);
-        errorMessage.value = err['message']?.toString() ??
+        errorMessage.value = TroclyHttp.extractErrorMessage(err) ??
             ArabicContentHelper.msg('Annulation impossible', 'تعذر الإلغاء');
         Get.snackbar('error'.tr, errorMessage.value);
         return null;
@@ -378,9 +363,10 @@ class MeetingController extends GetxController {
       final qs = <String, String>{};
       if (offerId != null && offerId.isNotEmpty) qs['offerId'] = offerId;
       if (partnerId != null && partnerId.isNotEmpty) qs['partnerId'] = partnerId;
-      final uri = Uri.parse('$_apiUrl/meetings/optimal-point')
-          .replace(queryParameters: qs.isEmpty ? null : qs);
-      final resp = await http.get(uri, headers: _headers());
+      final resp = await TroclyHttp.get(
+        '/meetings/optimal-point',
+        queryParameters: qs.isEmpty ? null : qs,
+      );
       if (resp.statusCode == 200) {
         return Map<String, dynamic>.from(jsonDecode(resp.body));
       }
@@ -395,9 +381,8 @@ class MeetingController extends GetxController {
     isLoading.value = true;
     errorMessage.value = '';
     try {
-      final resp = await http.post(
-        Uri.parse('$_apiUrl/meetings/qr/scan'),
-        headers: _headers(),
+      final resp = await TroclyHttp.post(
+        '/meetings/qr/scan',
         body: jsonEncode({'payload': scannedData.trim()}),
       );
       if (resp.statusCode == 200 || resp.statusCode == 201) {
@@ -425,7 +410,7 @@ class MeetingController extends GetxController {
         return meeting;
       } else {
         final err = jsonDecode(resp.body);
-        errorMessage.value = err['message']?.toString() ??
+        errorMessage.value = TroclyHttp.extractErrorMessage(err) ??
             ArabicContentHelper.msg('QR code invalide', 'رمز QR غير صالح');
         Get.snackbar(
           ArabicContentHelper.msg('Scan refusé', 'تم رفض المسح'),
@@ -434,7 +419,7 @@ class MeetingController extends GetxController {
         return null;
       }
     } catch (e) {
-      errorMessage.value = e.toString();
+      errorMessage.value = TroclyHttp.networkErrorMessage();
       Get.snackbar(
         ArabicContentHelper.msg('Erreur réseau', 'خطأ في الشبكة'),
         ArabicContentHelper.msg(

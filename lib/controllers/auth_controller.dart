@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
-import 'package:http/http.dart' as http;
+import '../core/network/trocly_http.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../core/constants/api_constants.dart';
@@ -18,6 +18,10 @@ import 'reviews_controller.dart';
 import 'wishlist_controller.dart';
 
 String get apiUrl => ApiConstants.baseUrl;
+
+/// Distinguishes a genuinely rejected refresh token (clear the persisted
+/// session) from a transient transport/5xx failure (keep it for next launch).
+enum TroclyRefreshOutcome { success, rejected, transient }
 
 class AuthController extends GetxController {
   var isLoading = false.obs;
@@ -36,6 +40,13 @@ class AuthController extends GetxController {
 
   /// Ephemeral in-memory token for incomplete OTP signups (never persisted as authenticated session).
   String _pendingProfileToken = '';
+
+  /// In-flight refresh shared by concurrent 401s (the API rotates the refresh
+  /// token on every use, so parallel refreshes would revoke each other).
+  Future<bool>? _inFlightRefresh;
+
+  /// Outcome of the most recent refresh attempt (see [TroclyRefreshOutcome]).
+  TroclyRefreshOutcome? lastRefreshOutcome;
 
   bool get isAdmin => userRole.value.toLowerCase() == 'admin';
 
@@ -79,7 +90,6 @@ class AuthController extends GetxController {
   }
 
   final storage = const FlutterSecureStorage();
-  final client = http.Client();
 
   static const _kAccess = 'trocly_accessToken';
   static const _kRefresh = 'trocly_refreshToken';
@@ -167,6 +177,20 @@ class AuthController extends GetxController {
       await prefs.remove(_kUserPhone);
       await prefs.remove(_kUserId);
       await prefs.remove(_kUserCity);
+
+      // Purge user-scoped caches (favorites ids, offline feed cache, recent
+      // searches), including legacy un-namespaced keys, so no per-user data
+      // leaks into a guest session or the next account on this device.
+      for (final key in prefs.getKeys()) {
+        if (key == 'cached_fav_ids' ||
+            key == 'trocly_cached_feed' ||
+            key == 'recent_searches' ||
+            key.startsWith('cached_fav_ids_') ||
+            key.startsWith('trocly_cached_feed_') ||
+            key.startsWith('recent_searches_')) {
+          await prefs.remove(key);
+        }
+      }
     } catch (_) {}
 
     if (!kIsWeb) {
@@ -242,8 +266,9 @@ class AuthController extends GetxController {
     errorMessage.value = '';
     try {
       final formattedPhone = formatPhone(phoneNumber);
-      final response = await client.post(
-        Uri.parse('$apiUrl/auth/register'),
+      final response = await TroclyHttp.post(
+        '/auth/register',
+        auth: false,
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode({
           'email': emailInput.trim().toLowerCase(),
@@ -264,7 +289,7 @@ class AuthController extends GetxController {
         if (data['requiresWhatsappVerification'] == true) {
           Get.snackbar(
             'otp_step'.tr,
-            data['message']?.toString() ??
+            TroclyHttp.extractErrorMessage(data) ??
                 ArabicContentHelper.msg(
                   'Vérifiez votre WhatsApp une seule fois.',
                   'تحقق من واتساب لمرة واحدة.',
@@ -275,7 +300,7 @@ class AuthController extends GetxController {
           await _applyAuthSuccess(data);
         }
       } else {
-        errorMessage.value = data['message']?.toString() ??
+        errorMessage.value = TroclyHttp.extractErrorMessage(data) ??
             ArabicContentHelper.msg(
               'Impossible de créer le compte.',
               'تعذر إنشاء الحساب.',
@@ -283,10 +308,7 @@ class AuthController extends GetxController {
         Get.snackbar('error'.tr, errorMessage.value);
       }
     } catch (e) {
-      errorMessage.value = ArabicContentHelper.msg(
-        'Erreur réseau : $e',
-        'خطأ في الشبكة: $e',
-      );
+      errorMessage.value = ArabicContentHelper.msg('Erreur réseau. Vérifiez votre connexion Internet.', 'خطأ في الشبكة. تحقق من اتصالك بالإنترنت.');
       Get.snackbar('error'.tr, errorMessage.value);
     } finally {
       isLoading.value = false;
@@ -298,8 +320,9 @@ class AuthController extends GetxController {
     isLoading.value = true;
     errorMessage.value = '';
     try {
-      final response = await client.post(
-        Uri.parse('$apiUrl/auth/login'),
+      final response = await TroclyHttp.post(
+        '/auth/login',
+        auth: false,
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode({
           'email': emailInput.trim().toLowerCase(),
@@ -314,7 +337,7 @@ class AuthController extends GetxController {
           email.value = emailInput.trim().toLowerCase();
           Get.snackbar(
             'otp_step'.tr,
-            data['message']?.toString() ??
+            TroclyHttp.extractErrorMessage(data) ??
                 ArabicContentHelper.msg(
                   'Vérifiez votre WhatsApp une seule fois.',
                   'تحقق من واتساب لمرة واحدة.',
@@ -325,7 +348,7 @@ class AuthController extends GetxController {
         }
         await _applyAuthSuccess(data);
       } else {
-        errorMessage.value = data['message']?.toString() ??
+        errorMessage.value = TroclyHttp.extractErrorMessage(data) ??
             ArabicContentHelper.msg(
               'E-mail ou mot de passe incorrect.',
               'البريد الإلكتروني أو كلمة المرور غير صحيحة.',
@@ -333,10 +356,7 @@ class AuthController extends GetxController {
         Get.snackbar('error'.tr, errorMessage.value);
       }
     } catch (e) {
-      errorMessage.value = ArabicContentHelper.msg(
-        'Erreur réseau : $e',
-        'خطأ في الشبكة: $e',
-      );
+      errorMessage.value = ArabicContentHelper.msg('Erreur réseau. Vérifiez votre connexion Internet.', 'خطأ في الشبكة. تحقق من اتصالك بالإنترنت.');
       Get.snackbar('error'.tr, errorMessage.value);
     } finally {
       isLoading.value = false;
@@ -385,12 +405,8 @@ class AuthController extends GetxController {
     isLoading.value = true;
     errorMessage.value = '';
     try {
-      final resp = await client.patch(
-        Uri.parse('$apiUrl/users/me'),
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer ${authToken.value}',
-        },
+      final resp = await TroclyHttp.patch(
+        '/users/me',
         body: jsonEncode({
           'displayName': displayName.trim(),
           'cityId': cityIdMap[city] ?? 1,
@@ -417,9 +433,9 @@ class AuthController extends GetxController {
         return true;
       }
       final err = resp.body.isNotEmpty ? jsonDecode(resp.body) : {};
-      errorMessage.value = err['message']?.toString() ?? 'Mise à jour impossible.';
+      errorMessage.value = TroclyHttp.extractErrorMessage(err) ?? 'Mise à jour impossible.';
     } catch (e) {
-      errorMessage.value = 'Erreur réseau : $e';
+      errorMessage.value = ArabicContentHelper.msg('Erreur réseau. Vérifiez votre connexion Internet.', 'خطأ في الشبكة. تحقق من اتصالك بالإنترنت.');
     } finally {
       isLoading.value = false;
     }
@@ -438,8 +454,9 @@ class AuthController extends GetxController {
     isLoading.value = true;
     errorMessage.value = '';
     try {
-      final response = await client.post(
-        Uri.parse('$apiUrl/auth/google'),
+      final response = await TroclyHttp.post(
+        '/auth/google',
+        auth: false,
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode({
           'email': emailInput.trim().toLowerCase(),
@@ -459,10 +476,10 @@ class AuthController extends GetxController {
         return true;
       }
       errorMessage.value =
-          data['message']?.toString() ?? 'Échec de connexion avec Google.';
+          TroclyHttp.extractErrorMessage(data) ?? 'Échec de connexion avec Google.';
       return false;
     } catch (e) {
-      errorMessage.value = 'Erreur réseau : $e';
+      errorMessage.value = ArabicContentHelper.msg('Erreur réseau. Vérifiez votre connexion Internet.', 'خطأ في الشبكة. تحقق من اتصالك بالإنترنت.');
       return false;
     } finally {
       isLoading.value = false;
@@ -473,8 +490,9 @@ class AuthController extends GetxController {
   Future<Map<String, dynamic>> forgotPassword(String emailInput) async {
     final cleanEmail = emailInput.trim().toLowerCase();
     try {
-      final response = await client.post(
-        Uri.parse('$apiUrl/auth/forgot-password'),
+      final response = await TroclyHttp.post(
+        '/auth/forgot-password',
+        auth: false,
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode({'email': cleanEmail}),
       );
@@ -482,7 +500,7 @@ class AuthController extends GetxController {
       if (response.statusCode == 200 || response.statusCode == 201) {
         return {
           'ok': true,
-          'message': data['message']?.toString() ??
+          'message': TroclyHttp.extractErrorMessage(data) ??
               'Code envoyé sur votre WhatsApp.',
           'messageAr': data['messageAr']?.toString() ??
               'تم إرسال الرمز إلى واتساب الخاص بك.',
@@ -491,11 +509,11 @@ class AuthController extends GetxController {
       }
       return {
         'ok': false,
-        'message': data['message']?.toString() ??
+        'message': TroclyHttp.extractErrorMessage(data) ??
             'Aucun compte trouvé avec cet e-mail.',
       };
     } catch (e) {
-      return {'ok': false, 'message': 'Erreur réseau : $e'};
+      return {'ok': false, 'message': ArabicContentHelper.msg('Erreur réseau. Vérifiez votre connexion Internet.', 'خطأ في الشبكة. تحقق من اتصالك بالإنترنت.')};
     }
   }
 
@@ -506,8 +524,9 @@ class AuthController extends GetxController {
     required String newPassword,
   }) async {
     try {
-      final response = await client.post(
-        Uri.parse('$apiUrl/auth/reset-password'),
+      final response = await TroclyHttp.post(
+        '/auth/reset-password',
+        auth: false,
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode({
           'email': emailInput.trim().toLowerCase(),
@@ -519,7 +538,7 @@ class AuthController extends GetxController {
       if (response.statusCode == 200 || response.statusCode == 201) {
         return {
           'ok': true,
-          'message': data['message']?.toString() ??
+          'message': TroclyHttp.extractErrorMessage(data) ??
               'Mot de passe réinitialisé avec succès !',
           'messageAr': data['messageAr']?.toString() ??
               'تم تغيير كلمة المرور بنجاح!',
@@ -527,11 +546,11 @@ class AuthController extends GetxController {
       }
       return {
         'ok': false,
-        'message': data['message']?.toString() ??
+        'message': TroclyHttp.extractErrorMessage(data) ??
             'Code invalide ou expiré.',
       };
     } catch (e) {
-      return {'ok': false, 'message': 'Erreur réseau : $e'};
+      return {'ok': false, 'message': ArabicContentHelper.msg('Erreur réseau. Vérifiez votre connexion Internet.', 'خطأ في الشبكة. تحقق من اتصالك بالإنترنت.')};
     }
   }
 
@@ -542,8 +561,9 @@ class AuthController extends GetxController {
     errorMessage.value = '';
     try {
       final formattedPhone = formatPhone(phoneNumber);
-      final response = await client.post(
-        Uri.parse('$apiUrl/auth/send-otp'),
+      final response = await TroclyHttp.post(
+        '/auth/send-otp',
+        auth: false,
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode({'phoneNumber': formattedPhone}),
       );
@@ -563,11 +583,11 @@ class AuthController extends GetxController {
       } else {
         final error = jsonDecode(response.body);
         errorMessage.value =
-            error['message']?.toString() ?? 'Échec d\'envoi du code';
+            TroclyHttp.extractErrorMessage(error) ?? 'Échec d\'envoi du code';
         Get.snackbar('error'.tr, errorMessage.value);
       }
     } catch (e) {
-      errorMessage.value = 'Erreur réseau : $e';
+      errorMessage.value = ArabicContentHelper.msg('Erreur réseau. Vérifiez votre connexion Internet.', 'خطأ في الشبكة. تحقق من اتصالك بالإنترنت.');
       Get.snackbar('error'.tr, errorMessage.value);
     } finally {
       isLoading.value = false;
@@ -578,8 +598,9 @@ class AuthController extends GetxController {
     isLoading.value = true;
     errorMessage.value = '';
     try {
-      final response = await client.post(
-        Uri.parse('$apiUrl/auth/verify-otp'),
+      final response = await TroclyHttp.post(
+        '/auth/verify-otp',
+        auth: false,
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode({
           'phoneNumber': phone.value,
@@ -625,11 +646,11 @@ class AuthController extends GetxController {
         await _navigateAfterAuth();
       } else {
         final error = jsonDecode(response.body);
-        errorMessage.value = error['message']?.toString() ?? 'Code invalide';
+        errorMessage.value = TroclyHttp.extractErrorMessage(error) ?? 'Code invalide';
         Get.snackbar('error'.tr, errorMessage.value);
       }
     } catch (e) {
-      errorMessage.value = 'Erreur réseau : $e';
+      errorMessage.value = ArabicContentHelper.msg('Erreur réseau. Vérifiez votre connexion Internet.', 'خطأ في الشبكة. تحقق من اتصالك بالإنترنت.');
       Get.snackbar('error'.tr, errorMessage.value);
     } finally {
       isLoading.value = false;
@@ -650,8 +671,9 @@ class AuthController extends GetxController {
     try {
       final bearer =
           _pendingProfileToken.isNotEmpty ? _pendingProfileToken : authToken.value;
-      final response = await client.post(
-        Uri.parse('$apiUrl/auth/complete-profile'),
+      final response = await TroclyHttp.post(
+        '/auth/complete-profile',
+        auth: false,
         headers: {
           'Content-Type': 'application/json',
           'Authorization': 'Bearer $bearer',
@@ -668,12 +690,12 @@ class AuthController extends GetxController {
         await _applyAuthSuccess(data);
       } else {
         final error = jsonDecode(response.body);
-        errorMessage.value = error['message']?.toString() ??
+        errorMessage.value = TroclyHttp.extractErrorMessage(error) ??
             'Impossible de finaliser le profil';
         Get.snackbar('error'.tr, errorMessage.value);
       }
     } catch (e) {
-      errorMessage.value = 'Erreur réseau : $e';
+      errorMessage.value = ArabicContentHelper.msg('Erreur réseau. Vérifiez votre connexion Internet.', 'خطأ في الشبكة. تحقق من اتصالك بالإنترنت.');
       Get.snackbar('error'.tr, errorMessage.value);
     } finally {
       isLoading.value = false;
@@ -682,122 +704,154 @@ class AuthController extends GetxController {
 
   Future<void> logout() async {
     final rt = refreshToken.value;
-    if (rt.isNotEmpty) {
-      try {
-        await client.post(
-          Uri.parse('$apiUrl/auth/logout'),
-          headers: {'Content-Type': 'application/json'},
-          body: jsonEncode({'refreshToken': rt}),
-        );
-      } catch (_) {}
-    }
-
-    authToken.value = '';
-    refreshToken.value = '';
-    _pendingProfileToken = '';
-    userId.value = '';
-    userName.value = '';
-    userPhoto.value = '';
-    email.value = '';
-    phone.value = '';
-    userRole.value = 'user';
-    whatsappVerified.value = false;
-    clearPendingRedirect();
-    await _clearSession();
-
-    // Purge user-scoped state across active GetX controllers so a subsequent sign-in never sees stale data
     try {
-      if (Get.isRegistered<ChatController>()) {
-        final c = Get.find<ChatController>();
-        c.disconnect();
-        c.messages.clear();
-        c.conversations.clear();
-        c.typingUsers.clear();
+      if (rt.isNotEmpty) {
+        await TroclyHttp.post(
+          '/auth/logout',
+          auth: false,
+          body: {'refreshToken': rt},
+          timeout: const Duration(seconds: 5),
+        );
       }
-      if (Get.isRegistered<OffersController>()) {
-        final o = Get.find<OffersController>();
-        o.receivedOffers.clear();
-        o.sentOffers.clear();
+    } catch (_) {
+      // Local logout must always proceed, even if the server is unreachable
+      // or the refresh-token revocation request fails/times out.
+    } finally {
+      authToken.value = '';
+      refreshToken.value = '';
+      _pendingProfileToken = '';
+      userId.value = '';
+      userName.value = '';
+      userPhoto.value = '';
+      email.value = '';
+      phone.value = '';
+      userRole.value = 'user';
+      whatsappVerified.value = false;
+      clearPendingRedirect();
+      await _clearSession();
+
+      // Purge user-scoped state across active GetX controllers so a subsequent sign-in never sees stale data
+      try {
+        if (Get.isRegistered<ChatController>()) {
+          final c = Get.find<ChatController>();
+          c.disconnect();
+          c.messages.clear();
+          c.conversations.clear();
+          c.typingUsers.clear();
+        }
+        if (Get.isRegistered<OffersController>()) {
+          final o = Get.find<OffersController>();
+          o.receivedOffers.clear();
+          o.sentOffers.clear();
+        }
+        if (Get.isRegistered<MeetingController>()) {
+          final m = Get.find<MeetingController>();
+          m.myMeetings.clear();
+          m.offerMeetings.clear();
+          m.currentMeeting.value = null;
+        }
+        if (Get.isRegistered<CyclesController>()) {
+          final cy = Get.find<CyclesController>();
+          cy.discoveredCycles.clear();
+          cy.myCycles.clear();
+          cy.activeCycle.value = null;
+        }
+        if (Get.isRegistered<NotificationsController>()) {
+          final n = Get.find<NotificationsController>();
+          n.notifications.clear();
+          n.unreadCount.value = 0;
+        }
+        if (Get.isRegistered<FavoritesController>()) {
+          final f = Get.find<FavoritesController>();
+          f.favoriteIds.clear();
+          f.favoriteListings.clear();
+        }
+        if (Get.isRegistered<WishlistController>()) {
+          final w = Get.find<WishlistController>();
+          w.wishlists.clear();
+          w.recommendations.clear();
+        }
+        if (Get.isRegistered<ReviewsController>()) {
+          Get.find<ReviewsController>().userStats.value = null;
+        }
+        if (Get.isRegistered<ListingsController>()) {
+          final l = Get.find<ListingsController>();
+          l.myListings.clear();
+          l.smartMatches.clear();
+          l.blockedUserIds.clear();
+        }
+      } catch (e) {
+        debugPrint('Cross-controller logout cleanup warning: $e');
       }
-      if (Get.isRegistered<MeetingController>()) {
-        final m = Get.find<MeetingController>();
-        m.myMeetings.clear();
-        m.offerMeetings.clear();
-        m.currentMeeting.value = null;
-      }
-      if (Get.isRegistered<CyclesController>()) {
-        final cy = Get.find<CyclesController>();
-        cy.discoveredCycles.clear();
-        cy.myCycles.clear();
-        cy.activeCycle.value = null;
-      }
-      if (Get.isRegistered<NotificationsController>()) {
-        final n = Get.find<NotificationsController>();
-        n.notifications.clear();
-        n.unreadCount.value = 0;
-      }
-      if (Get.isRegistered<FavoritesController>()) {
-        final f = Get.find<FavoritesController>();
-        f.favoriteIds.clear();
-        f.favoriteListings.clear();
-      }
-      if (Get.isRegistered<WishlistController>()) {
-        final w = Get.find<WishlistController>();
-        w.wishlists.clear();
-        w.recommendations.clear();
-      }
-      if (Get.isRegistered<ReviewsController>()) {
-        Get.find<ReviewsController>().userStats.value = null;
-      }
-      if (Get.isRegistered<ListingsController>()) {
-        final l = Get.find<ListingsController>();
-        l.myListings.clear();
-        l.smartMatches.clear();
-        l.blockedUserIds.clear();
-      }
-    } catch (e) {
-      debugPrint('Cross-controller logout cleanup warning: $e');
     }
 
     Get.offAllNamed('/feed');
   }
 
-  Future<bool> refreshAccessToken() async {
+  /// Refreshes the access token, deduplicating concurrent callers onto a
+  /// single in-flight request. The API rotates (revokes) the refresh token
+  /// on every use, so parallel refreshes with the same token would fail.
+  Future<bool> refreshAccessToken() {
+    final running = _inFlightRefresh;
+    if (running != null) return running;
+    late final Future<bool> future;
+    future = _refreshAccessTokenInternal().whenComplete(() {
+      if (identical(_inFlightRefresh, future)) _inFlightRefresh = null;
+    });
+    _inFlightRefresh = future;
+    return future;
+  }
+
+  Future<bool> _refreshAccessTokenInternal() async {
     final rt = refreshToken.value;
-    if (rt.isEmpty) return false;
+    if (rt.isEmpty) {
+      lastRefreshOutcome = TroclyRefreshOutcome.rejected;
+      return false;
+    }
     try {
-      final resp = await client.post(
-        Uri.parse('$apiUrl/auth/refresh'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'refreshToken': rt}),
+      final resp = await TroclyHttp.post(
+        '/auth/refresh',
+        auth: false,
+        body: {'refreshToken': rt},
       );
       if (resp.statusCode == 200 || resp.statusCode == 201) {
-        final data = jsonDecode(resp.body);
-        if (data['accessToken'] != null) {
+        final data = TroclyHttp.tryDecodeJson(resp.body);
+        if (data is Map && data['accessToken'] != null) {
           authToken.value = data['accessToken'].toString();
           _hydrateFromJwt(authToken.value);
+          if (data['refreshToken'] != null) {
+            refreshToken.value = data['refreshToken'].toString();
+          }
+          if (data['user'] is Map) {
+            _hydrateFromUserMap(data['user'] as Map);
+          }
+          // Persist the rotated refresh token IMMEDIATELY: the server has
+          // already revoked the previous one, so delaying risks data loss.
+          await _persistSession(
+            access: authToken.value,
+            refresh: refreshToken.value,
+            id: userId.value,
+            name: userName.value,
+            mail: email.value,
+            phoneNum: phone.value,
+            city: selectedCity.value,
+          );
+          lastRefreshOutcome = TroclyRefreshOutcome.success;
+          return true;
         }
-        if (data['refreshToken'] != null) {
-          refreshToken.value = data['refreshToken'].toString();
-        }
-        if (data['user'] is Map) {
-          _hydrateFromUserMap(data['user'] as Map);
-        }
-        await _persistSession(
-          access: authToken.value,
-          refresh: refreshToken.value,
-          id: userId.value,
-          name: userName.value,
-          mail: email.value,
-          phoneNum: phone.value,
-          city: selectedCity.value,
-        );
-        return true;
+        // Malformed success payload: keep the persisted session untouched.
+        lastRefreshOutcome = TroclyRefreshOutcome.transient;
+        return false;
       }
+      lastRefreshOutcome = (resp.statusCode == 401 || resp.statusCode == 403)
+          ? TroclyRefreshOutcome.rejected
+          : TroclyRefreshOutcome.transient;
+      return false;
     } catch (e) {
       debugPrint('refreshAccessToken warning: $e');
+      lastRefreshOutcome = TroclyRefreshOutcome.transient;
+      return false;
     }
-    return false;
   }
 
   bool _isJwtExpiringSoon(String token) {
@@ -876,16 +930,26 @@ class AuthController extends GetxController {
         authToken.value = token;
         _hydrateFromJwt(token);
         if (_isJwtExpiringSoon(token)) {
-          final refreshed = refreshToken.value.isNotEmpty
-              ? await refreshAccessToken()
-              : false;
+          final hasRefresh = refreshToken.value.isNotEmpty;
+          if (!hasRefresh) lastRefreshOutcome = TroclyRefreshOutcome.rejected;
+          final refreshed =
+              hasRefresh ? await refreshAccessToken() : false;
           if (!refreshed) {
-            // Clear zombie expired session cleanly rather than keeping an invalid bearer token
-            authToken.value = '';
-            refreshToken.value = '';
-            userId.value = '';
-            userRole.value = 'user';
-            await _clearSession();
+            if (lastRefreshOutcome == TroclyRefreshOutcome.transient) {
+              // Network/5xx failure at startup: keep the persisted session
+              // (refresh token included) for the next launch instead of
+              // logging the user out. Only drop the stale access token
+              // from memory; storage remains untouched.
+              authToken.value = '';
+            } else {
+              // Genuinely rejected (revoked/expired/suspended): clear the
+              // zombie expired session cleanly.
+              authToken.value = '';
+              refreshToken.value = '';
+              userId.value = '';
+              userRole.value = 'user';
+              await _clearSession();
+            }
           }
         }
       }

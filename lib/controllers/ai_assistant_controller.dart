@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 
 import '../core/constants/api_constants.dart';
+import '../core/network/trocly_http.dart';
 import '../core/i18n/app_translations.dart';
 import '../core/services/tts_service.dart';
 import '../core/services/voice_recorder_service.dart';
@@ -64,17 +65,19 @@ class AiChatMessage {
 }
 
 class AiAssistantController extends GetxController {
-  final http.Client client;
+  /// Optional injected transport (used by tests). Null in production:
+  /// requests then go through [TroclyHttp] (timeout + auth refresh).
+  final http.Client? client;
   final VoiceRecorderGateway recorder;
   final TtsGateway tts;
   final ImagePicker imagePicker;
 
   AiAssistantController({
-    http.Client? client,
+    this.client,
     VoiceRecorderGateway? recorder,
     TtsGateway? tts,
     ImagePicker? imagePicker,
-  })  : client = client ?? http.Client(),
+  })  :
         recorder = recorder ?? RealVoiceRecorderGateway(),
         tts = tts ?? RealTtsGateway(),
         imagePicker = imagePicker ?? ImagePicker();
@@ -158,6 +161,22 @@ class AiAssistantController extends GetxController {
       if (c.trim().isNotEmpty) return c.trim();
     }
     return 'Meknès';
+  }
+
+  Future<http.Response> _postJson(
+    String path,
+    Map<String, dynamic> body, {
+    Map<String, String>? headers,
+  }) {
+    final injected = client;
+    if (injected != null) {
+      return injected.post(
+        Uri.parse('${ApiConstants.baseUrl}$path'),
+        headers: {'Content-Type': 'application/json', ...?headers},
+        body: jsonEncode(body),
+      );
+    }
+    return TroclyHttp.post(path, body: body, headers: headers);
   }
 
   int? _currentCityId() {
@@ -377,11 +396,7 @@ class AiAssistantController extends GetxController {
       final cid = _currentCityId();
       if (cid != null) payload['userCityId'] = cid;
 
-      final resp = await client.post(
-        Uri.parse('${ApiConstants.baseUrl}/listings/ai-chat'),
-        headers: const {'Content-Type': 'application/json'},
-        body: jsonEncode(payload),
-      );
+      final resp = await _postJson('/listings/ai-chat', payload);
 
       if (resp.statusCode == 200 || resp.statusCode == 201) {
         final data = Map<String, dynamic>.from(jsonDecode(resp.body));
@@ -430,8 +445,10 @@ class AiAssistantController extends GetxController {
             : 'L’assistant IA est momentanément indisponible.';
         try {
           final errJson = jsonDecode(resp.body);
-          if (errJson is Map && errJson['message'] != null) {
-            errText = errJson['message'].toString();
+          if (errJson is Map) {
+            errText =
+                TroclyHttp.extractErrorMessage(errJson, fallback: errText) ??
+                    errText;
           }
         } catch (_) {}
         messages.add(
@@ -470,13 +487,10 @@ class AiAssistantController extends GetxController {
       final cid = _currentCityId();
       final bodyMap = <String, dynamic>{'title': clean};
       if (cid != null) bodyMap['cityId'] = cid;
-      final resp = await client.post(
-        Uri.parse('${ApiConstants.baseUrl}/wishlists'),
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer $token',
-        },
-        body: jsonEncode(bodyMap),
+      final resp = await _postJson(
+        '/wishlists',
+        bodyMap,
+        headers: {'Authorization': 'Bearer $token'},
       );
       return resp.statusCode == 200 || resp.statusCode == 201;
     } catch (_) {

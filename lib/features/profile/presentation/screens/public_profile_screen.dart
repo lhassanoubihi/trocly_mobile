@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
-import 'package:http/http.dart' as http;
+import '../../../../core/network/trocly_http.dart';
 import '../../../../controllers/auth_controller.dart';
 import '../../../../controllers/listings_controller.dart';
 import '../../../../core/constants/api_constants.dart';
@@ -35,8 +35,8 @@ class _PublicProfileScreenState extends State<PublicProfileScreen> {
   Future<void> _load() async {
     final id = Get.parameters['id'] ?? '';
     try {
-      final resp = await http.get(
-        Uri.parse('${ApiConstants.baseUrl}/users/$id/public-profile'),
+      final resp = await TroclyHttp.get(
+        '/users/${Uri.encodeComponent(id)}/public-profile',
       );
       if (resp.statusCode == 200) {
         _data = Map<String, dynamic>.from(jsonDecode(resp.body));
@@ -44,7 +44,7 @@ class _PublicProfileScreenState extends State<PublicProfileScreen> {
         _error = ArabicContentHelper.isArabic ? 'العضو غير موجود' : 'Membre introuvable';
       }
     } catch (e) {
-      _error = 'Erreur réseau : $e';
+      _error = ArabicContentHelper.msg('Erreur réseau. Vérifiez votre connexion Internet.', 'خطأ في الشبكة. تحقق من اتصالك بالإنترنت.');
     }
     if (mounted) setState(() => _loading = false);
   }

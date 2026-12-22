@@ -1,9 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
-import '../constants/api_constants.dart';
+import '../network/trocly_http.dart';
 
 /// Captures uncaught Flutter/platform exceptions locally (rolling 10-entry buffer)
 /// and optionally forwards non-blocking crash reports to `POST /health/client-crash`.
@@ -47,13 +46,12 @@ class CrashReporterService {
 
   static Future<void> _postRemote(Map<String, dynamic> entry) async {
     try {
-      await http
-          .post(
-            Uri.parse('${ApiConstants.baseUrl}/health/client-crash'),
-            headers: const {'Content-Type': 'application/json'},
-            body: jsonEncode(entry),
-          )
-          .timeout(const Duration(seconds: 3));
+      await TroclyHttp.post(
+        '/health/client-crash',
+        auth: false,
+        body: entry,
+        timeout: const Duration(seconds: 3),
+      );
     } catch (_) {}
   }
 

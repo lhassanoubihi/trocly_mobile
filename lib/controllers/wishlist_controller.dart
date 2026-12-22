@@ -115,12 +115,12 @@ class WishlistController extends GetxController {
         return true;
       } else {
         final body = res.body.isNotEmpty ? jsonDecode(res.body) : {};
-        errorMessage.value = body['message']?.toString() ?? 'Action refusée.';
+        errorMessage.value = TroclyHttp.extractErrorMessage(body) ?? 'Action refusée.';
         Get.snackbar('error'.tr, errorMessage.value);
         return false;
       }
     } catch (e) {
-      errorMessage.value = 'Erreur réseau : $e';
+      errorMessage.value = ArabicContentHelper.msg('Erreur réseau. Vérifiez votre connexion Internet.', 'خطأ في الشبكة. تحقق من اتصالك بالإنترنت.');
       Get.snackbar('error'.tr, errorMessage.value);
       return false;
     } finally {
