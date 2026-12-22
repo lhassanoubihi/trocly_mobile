@@ -315,7 +315,7 @@ class ListingsController extends GetxController {
   /// Offline feed cache is namespaced by user + city so it never leaks
   /// across accounts or bleeds one city's feed into another.
   String _feedCacheKey({int? cityId, bool allCities = false}) =>
-      'trocly_cached_feed_v1_$_cacheUserId_${allCities ? 'all' : (cityId?.toString() ?? 'unresolved')}';
+      'trocly_cached_feed_v1_${_cacheUserId}_${allCities ? 'all' : (cityId?.toString() ?? 'unresolved')}';
 
   /// Removes every offline feed cache entry (all users/cities + legacy key).
   Future<void> clearFeedCaches() async {

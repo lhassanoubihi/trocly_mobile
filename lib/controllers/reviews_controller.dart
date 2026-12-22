@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 import '../core/network/trocly_http.dart';
-import 'auth_controller.dart';
 import '../core/i18n/app_translations.dart';
 
 class ReviewModel {
@@ -76,7 +75,6 @@ class ReviewsController extends GetxController {
   final isLoading = false.obs;
   final errorMessage = ''.obs;
 
-  AuthController get _auth => Get.find<AuthController>();
 
 
   /// D5 - Post a mutual review (JWT authenticated)
