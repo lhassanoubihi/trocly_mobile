@@ -33,25 +33,26 @@ jobs:
         run: |
           flutter analyze --no-fatal-infos --machine > analyze-machine.jsonl || true
           python3 - <<'PYEOF'
-          import json, os
+          import os
           ws = os.environ.get('GITHUB_WORKSPACE', '')
           sev_map = {'ERROR': 'error', 'WARNING': 'warning', 'INFO': 'notice'}
           for line in open('analyze-machine.jsonl'):
               line = line.strip()
-              if not line.startswith('{'):
+              if not line or '|' not in line:
                   continue
-              try:
-                  d = json.loads(line)
-              except Exception:
+              parts = line.split('|')
+              if len(parts) < 7:
+                  print(f"::error::{line}")
                   continue
-              sev = sev_map.get(d.get('severity', ''), 'warning')
-              loc = d.get('location') or {}
-              fpath = loc.get('file') or ''
+              sev = sev_map.get(parts[0].strip().upper(), 'warning')
+              code = parts[2].strip()
+              fpath = parts[3].strip()
               if ws and fpath.startswith(ws):
                   fpath = fpath[len(ws) + 1:]
-              msg = (d.get('message') or '').replace('\n', ' ').replace('\r', ' ')
-              code = d.get('code') or d.get('type') or ''
-              print(f"::{sev} file={fpath},line={loc.get('line') or 1},col={loc.get('column') or 1}::{msg} [{code}]")
+              lno = parts[4].strip() or '1'
+              cno = parts[5].strip() or '1'
+              msg = ' '.join(parts[6:]).replace('\n', ' ').replace('\r', ' ')
+              print(f"::{sev} file={fpath},line={lno},col={cno}::{msg} [{code}]")
           PYEOF
           flutter analyze --no-fatal-infos
 
